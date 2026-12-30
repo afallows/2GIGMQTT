@@ -53,15 +53,9 @@ Default pin assignments are in `AppConfig.h`:
 | RX (input)   | GPIO6 (ESP TX)    | Red            |
 
 On the GC2 the UART is the white 4-pin connector **J4**, on the back of the
-board near TP2 and TP3. The development unit is wired as follows; the pin order
-is not documented, so identify each pin with a meter before connecting it:
-
-| J4 signal | ESP32-S3-Zero |
-|---|---|
-| 3.3 V | 3V3 (not 5V) |
-| Ground | GND |
-| TX | GPIO5 |
-| RX | GPIO6 |
+board near TP2 and TP3. The pin order is not documented and wire colours can
+differ, so identify each pin with a meter before connecting it. Connect J4's
+3.3 V to the ESP32's 3V3 pin, not to 5V.
 
 Powering the ESP32 from J4 loads the panel's own supply, and early firmware
 caused random panel resets that way. If the panel restarts unexpectedly, power

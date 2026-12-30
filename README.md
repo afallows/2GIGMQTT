@@ -51,6 +51,39 @@ Default pin assignments are in `AppConfig.h`:
 | GPIO6 (ESP TX) | Panel RX |
 | GND | Panel ground |
 
+On the GC2 the UART is the white 4-pin connector **J4**, on the back of the
+board near TP2 and TP3. The development unit is wired as follows; the pin order
+is not documented, so identify each pin with a meter before connecting it:
+
+| J4 signal | ESP32-S3-Zero |
+|---|---|
+| 3.3 V | 3V3 (not 5V) |
+| Ground | GND |
+| TX | GPIO5 |
+| RX | GPIO6 |
+
+Powering the ESP32 from J4 loads the panel's own supply, and early firmware
+caused random panel resets that way. If the panel restarts unexpectedly, power
+the ESP32 over USB instead and leave J4's 3.3 V disconnected. Never connect USB
+and J4's 3.3 V at the same time.
+
+### Listen only
+
+Tick **Listen only** on the setup page to make the bridge purely passive: it
+never transmits to the panel, including after restarts, and does not unlock the
+service console. The panel prints live sensor, arming, and Z-Wave activity
+without being unlocked, so this is enough to follow zones and arming changes.
+For a physical guarantee, also leave J4 RX (GPIO6) disconnected.
+
+A bridge that has not been set up yet is always listen-only. The setting can be
+changed later over Telnet with `/passive on` and `/passive off`, but
+deliberately not over MQTT.
+
+While listening only, zones appear as they report and without their programmed
+names or types; arming state is unknown until it changes; and panel trouble,
+tamper, alarm memory, and volume are not reported. Arm, disarm, bypass, chime,
+and volume commands are rejected.
+
 GPIO5/GPIO6 use UART1, so boot messages cannot reach the panel. The USB
 connector remains on GPIO19/GPIO20. GPIO0 remains the BOOT/factory-reset
 button, and GPIO21 drives the onboard WS2812 RGB status LED.
@@ -142,7 +175,10 @@ The ESP32 handles these local commands and never forwards them verbatim:
 | Command | Action |
 |---|---|
 | `/monitor` | Automatic-control monitor mode. Blocks arbitrary typed panel commands, resumes persistent debug-unlock supervision, and schedules a zone-programming refresh. |
-| `/listen on` | Strictly passive mode. Clears queued input and blocks **all** UART transmissions, including unlock checks and metadata polls. |
+| `/status` | Show firmware, panel access, baud rate, and receive-error and dropped-output counters. |
+| `/passive on` | Save listen-only: never transmit to the panel, including after restarts. |
+| `/passive off` | Save full control and return to monitor mode. |
+| `/listen on` | Strictly passive mode until the next restart. Clears queued input and blocks **all** UART transmissions, including unlock checks and metadata polls. |
 | `/listen off` | Maintenance mode. Allows authenticated typed commands and resumes persistent debug-unlock supervision. |
 | `/unlock` | Immediately schedules the automatic debug-unlock sequence in monitor or maintenance mode. |
 | `/baud auto` | Stop the current UART and immediately restart automatic baud detection. |
@@ -150,7 +186,7 @@ The ESP32 handles these local commands and never forwards them verbatim:
 
 Normal typed panel commands are allowed only in maintenance mode and are paced
 at one command per second. Panel output continues to stream in every mode.
-The bridge starts in Monitor mode. It is safe from arbitrary typed maintenance
+Unless listen-only is saved, the bridge starts in Monitor mode. It is safe from arbitrary typed maintenance
 input, but it is not zero-TX: it maintains debug access, requests zone
 programming, and can issue allow-listed MQTT control commands. Use `/listen on`
 whenever the ESP32 must remain completely passive; MQTT control is rejected

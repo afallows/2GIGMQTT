@@ -101,6 +101,10 @@ void processNetwork() {
             provisioningPortal.loop();
             ProvisionedSettings settings;
             if (provisioningPortal.takeConnectedSettings(settings)) {
+                // Saved first: a password marks the bridge as provisioned,
+                // and it must not restart without this choice.
+                const bool listenOnlySaved =
+                    credentialStore.setListenOnly(settings.listenOnly);
                 const bool passwordSaved =
                     credentialStore.setTelnetPassword(settings.telnetPassword);
                 const bool mqttSaved =
@@ -108,7 +112,8 @@ void processNetwork() {
                 settings.wifiPassword = String();
                 settings.telnetPassword = String();
                 settings.mqtt.password = String();
-                if (passwordSaved && mqttSaved) {
+                if (passwordSaved && mqttSaved && listenOnlySaved) {
+                    panelBridge.setListenOnly(settings.listenOnly);
                     statusLed.setProvisioned(true);
                     mqttService.reloadSettings();
                     announceNetworkReady();

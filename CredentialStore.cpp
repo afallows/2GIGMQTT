@@ -16,6 +16,7 @@ constexpr char kMqttUsernameKey[] = "mqUser";
 constexpr char kMqttPasswordKey[] = "mqPass";
 constexpr char kMqttBaseTopicKey[] = "mqBase";
 constexpr char kMqttDiscoveryKey[] = "mqDiscover";
+constexpr char kListenOnlyKey[] = "listenOnly";
 }  // namespace
 
 bool CredentialStore::otaPasswordHash(const String& password,
@@ -236,6 +237,22 @@ bool CredentialStore::setMqttSettings(const MqttSettings& settings) {
             saved;
     saved = preferences.putBool(kMqttDiscoveryKey, settings.discovery) == 1 &&
             saved;
+    preferences.end();
+    return saved;
+}
+
+bool CredentialStore::listenOnly() const {
+    Preferences preferences;
+    if (!preferences.begin(kNamespace, true)) return false;
+    const bool enabled = preferences.getBool(kListenOnlyKey, false);
+    preferences.end();
+    return enabled;
+}
+
+bool CredentialStore::setListenOnly(bool enabled) {
+    Preferences preferences;
+    if (!preferences.begin(kNamespace, false)) return false;
+    const bool saved = preferences.putBool(kListenOnlyKey, enabled) == 1;
     preferences.end();
     return saved;
 }

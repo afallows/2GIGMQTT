@@ -72,6 +72,10 @@ class Gc2SounderVolumePreset(Gc2Entity, SelectEntity):
         )
 
     @property
+    def available(self) -> bool:
+        return super().available and self._supports("sounder_volume_control")
+
+    @property
     def current_option(self) -> str | None:
         """Return the preset confirmed by the panel console."""
         volume = self.coordinator.data.sounder_volume
@@ -111,7 +115,11 @@ class Gc2ZoneChime(Gc2Entity, SelectEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and bool(self.zone)
+        return (
+            super().available
+            and bool(self.zone)
+            and self._supports("zone_chime_control")
+        )
 
     @property
     def current_option(self) -> str | None:

@@ -150,6 +150,25 @@ void MqttService::connectIfNeeded() {
     nextPublishAt_ = millis();
 }
 
+void MqttService::clearPolledTopics() {
+    // These describe conditions only a poll can confirm. In listen-only mode
+    // a retained value from an earlier session would never be corrected, so
+    // remove it instead of showing a healthy panel nobody has checked.
+    for (const char* suffix : {"panel/security", "panel/trouble",
+                               "panel/alarm_memory", "panel/sounder_volume"}) {
+        client_.publish(makeTopic(suffix).c_str(), "", true);
+    }
+    for (uint8_t slot = 0; slot < Gc2State::kMaxTroubles; ++slot) {
+        char suffix[24];
+        snprintf(suffix, sizeof(suffix), "panel/trouble/%02u", slot);
+        client_.publish(makeTopic(suffix).c_str(), "", true);
+    }
+    if (state_.alarmState() == "unknown") {
+        client_.publish(makeTopic("panel/state").c_str(), "", true);
+        client_.publish(makeTopic("panel/status").c_str(), "", true);
+    }
+}
+
 void MqttService::onMessage(char* topic, uint8_t* payload,
                             unsigned int length) {
     String message;
@@ -337,6 +356,12 @@ void MqttService::publishNext() {
         return;
     }
 
+    if (publishedListenOnly_ != bridge_.listenOnly()) {
+        // Changed from Telnet: update the advertised capabilities.
+        publishedListenOnly_ = bridge_.listenOnly();
+        if (publishedListenOnly_) clearPolledTopics();
+        manifestPublished_ = false;
+    }
     if (!manifestPublished_) {
         manifestPublished_ = publishManifest();
         return;
@@ -562,7 +587,19 @@ bool MqttService::publishManifest() {
     payload += AppConfig::kFirmwareVersion;
     payload += F("\",\"bridge_build\":\"");
     payload += DeviceIdentity::firmwareBuild();
-    payload += F("\",\"max_zones\":74,\"capabilities\":{\"alarm_control\":true,\"zone_bypass\":true,\"zone_inventory\":true,\"zone_battery\":true,\"zone_trouble\":true,\"panel_security\":true,\"alarm_memory\":true,\"observed_users\":true,\"uart_baud_control\":true,\"sounder_volume_control\":true,\"zone_chime_control\":true}}");
+    const char* controls = bridge_.listenOnly() ? "false" : "true";
+    payload += F("\",\"listen_only\":");
+    payload += bridge_.listenOnly() ? F("true") : F("false");
+    payload += F(",\"max_zones\":74,\"capabilities\":{\"zone_inventory\":true,\"zone_battery\":true,\"observed_users\":true,\"uart_baud_control\":true");
+    for (const char* capability :
+         {"alarm_control", "zone_bypass", "zone_trouble", "panel_security",
+          "alarm_memory", "sounder_volume_control", "zone_chime_control"}) {
+        payload += F(",\"");
+        payload += capability;
+        payload += F("\":");
+        payload += controls;
+    }
+    payload += F("}}");
     if (!publishRetained("manifest", payload)) return false;
     if (!publishRetained("version", DeviceIdentity::firmwareString())) {
         return false;

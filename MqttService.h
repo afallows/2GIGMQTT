@@ -55,6 +55,7 @@ class MqttService {
     uint16_t legacyCleanupStage_ = kLegacyCleanupCount;
     uint16_t nativeCleanupStage_ = kNativeDiscoveryCleanupCount;
     bool manifestPublished_ = false;
+    bool publishedListenOnly_ = false;
     bool zoneDiscoveryPublished_[Gc2State::kMaxZones]{};
     uint32_t publishedZoneMetadataRevision_[Gc2State::kMaxZones]{};
     uint32_t publishedZoneRevision_[Gc2State::kMaxZones]{};
@@ -79,6 +80,7 @@ class MqttService {
     bool publishLegacyCleanup(uint16_t stage);
     bool publishNativeDiscoveryCleanup(uint16_t stage);
     bool publishManifest();
+    void clearPolledTopics();
     bool publishBaseDiscovery(uint8_t stage);
     bool publishZoneDiscovery(uint8_t zone);
     bool publishZoneBypassDiscovery(uint8_t zone);

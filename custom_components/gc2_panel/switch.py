@@ -54,7 +54,11 @@ class Gc2ZoneBypass(Gc2Entity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and bool(self.zone)
+        return (
+            super().available
+            and bool(self.zone)
+            and self._supports("zone_bypass")
+        )
 
     @property
     def is_on(self) -> bool | None:

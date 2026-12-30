@@ -19,6 +19,13 @@ class Gc2Entity(CoordinatorEntity[Gc2Coordinator]):
         """Report the bridge's MQTT last-will state."""
         return self.coordinator.data.available
 
+    def _supports(self, capability: str) -> bool:
+        """Whether the bridge accepts this control; older firmware always does."""
+        capabilities = self.coordinator.data.manifest.get("capabilities")
+        if not isinstance(capabilities, dict):
+            return True
+        return capabilities.get(capability, True) is not False
+
     @property
     def device_info(self) -> DeviceInfo:
         """Group all GC2 data below one panel device."""

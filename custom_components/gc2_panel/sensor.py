@@ -47,6 +47,12 @@ _SENSORS = (
     ),
     Gc2SensorSpec("panel_firmware", "Panel firmware", lambda data: data.firmware.get("version"), lambda data: dict(data.firmware)),
     Gc2SensorSpec("bridge_firmware", "Bridge firmware", _bridge_firmware),
+    Gc2SensorSpec(
+        "panel_access",
+        "Panel access",
+        lambda data: None if "listen_only" not in data.manifest
+        else "Listen only" if data.manifest["listen_only"] else "Full control",
+    ),
     Gc2SensorSpec("uart_baud", "UART baud", lambda data: data.baud),
     Gc2SensorSpec("last_action_origin", "Last alarm action origin", lambda data: data.panel.get("origin"), lambda data: dict(data.panel)),
     Gc2SensorSpec("last_action_user", "Last alarm user ID", lambda data: data.panel.get("user")),

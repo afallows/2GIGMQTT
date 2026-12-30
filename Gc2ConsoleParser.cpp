@@ -146,10 +146,10 @@ bool Gc2ConsoleParser::parseZoneSnapshot(const String& line) {
                                 "snapshot", "panel");
         return true;
     }
-    if (line.indexOf(" OPEN ") >= 0) {
+    // The panel prints OPENED here. How it lists a zone that is both open and
+    // bypassed has not been observed, so leave the bypass state alone.
+    if (line.indexOf(" OPENED ") >= 0 || line.indexOf(" OPEN ") >= 0) {
         state_.recordZoneState(static_cast<uint8_t>(zone), true, true);
-        state_.recordZoneBypass(static_cast<uint8_t>(zone), false, 0,
-                                "snapshot", "panel");
         return true;
     }
     if (line.indexOf(" BYPASSED ") >= 0) {

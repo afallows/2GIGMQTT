@@ -45,11 +45,12 @@ labels are used only when no programmed name can be decoded; their internal
 
 Default pin assignments are in `AppConfig.h`:
 
-| ESP32-S3-Zero | Connect to GC2 |
-|---|---|
-| GPIO5 (ESP RX) | Panel TX |
-| GPIO6 (ESP TX) | Panel RX |
-| GND | Panel ground |
+| J4 signal    | ESP32-S3-Zero pin | My wire colour |
+|--------------|-------------------|----------------|
+| 3.3 V        | 3V3      | Yellow         |
+| GND          | GND               | Green          |
+| TX (output)  | GPIO5 (ESP RX)    | Purple         |
+| RX (input)   | GPIO6 (ESP TX)    | Red            |
 
 GPIO5/GPIO6 use UART1, so boot messages cannot reach the panel. The USB
 connector remains on GPIO19/GPIO20. GPIO0 remains the BOOT/factory-reset

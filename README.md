@@ -273,7 +273,8 @@ fields. It also contains normalized `trouble_active`, `tamper`, and
 `supervision_lost` fields. The bridge initializes state from the panel's read-only `zones` query,
 then conditions live RF packets and open/restore messages. A bypassed open
 sensor remains `ON`; the bridge never hides an open contact by reporting it
-closed.
+closed. `state_live` is `true` when the panel printed the change as it happened,
+and `false` when a poll or a sensor's routine check-in supplied the state.
 
 Every zone transition is taken from three independent console lines so a
 single lost line cannot leave a stale state: the sensor-layer RF packet
@@ -481,7 +482,8 @@ Zone device classes are conditioned as follows:
 | Carbon monoxide | `carbon_monoxide` |
 | Gas | `gas` |
 | Water/flood | `moisture` |
-| Glass break | `sound` (when supported by the panel metadata) |
+| Glass break | `sound` |
+| High / low temperature | `heat` / `cold` |
 | Unclassified contact | `opening` |
 
 Home and Away arming, disarming, bypass, and zone-chime changes go to the

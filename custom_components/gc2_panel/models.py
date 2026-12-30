@@ -67,11 +67,49 @@ def tamper_transition(
     return f"{prefix}tampered" if current else f"{prefix}tamper_restored"
 
 
+def zone_device_class(zone: dict[str, Any]) -> str:
+    """Return the Home Assistant binary sensor class describing a zone."""
+    text = f"{zone.get('name', '')} {zone.get('zone_type', '')}".lower()
+    if "carbon monoxide" in text:
+        return "carbon_monoxide"
+    if "smoke" in text or "fire" in text:
+        return "smoke"
+    if "water" in text or "flood" in text:
+        return "moisture"
+    if "gas" in text:
+        return "gas"
+    if "motion" in text or "interior" in text:
+        return "motion"
+    # Before the location words: a glass break or temperature sensor in the
+    # garage is not a garage door.
+    if "glass break" in text:
+        return "sound"
+    if "temperature" in text or "freezer" in text:
+        if "high" in text:
+            return "heat"
+        return "cold" if "low" in text else "problem"
+    if "window" in text:
+        return "window"
+    if "garage" in text:
+        return "garage_door"
+    if any(value in text for value in ("door", "entry", "gate")):
+        return "door"
+    return "opening"
+
+
 def zone_activity_transition(
     zone: dict[str, Any], previous: str | None, current: str | None
 ) -> str | None:
-    """Describe a genuine zone transition, excluding initialization states."""
-    if previous not in ("ON", "OFF") or current not in ("ON", "OFF"):
+    """Describe a genuine zone transition, excluding initialization states.
+
+    A listen-only bridge starts with every zone unknown. The first change is
+    still genuine when the bridge marks it as seen live (firmware 0.10.1).
+    """
+    if current not in ("ON", "OFF"):
+        return None
+    if previous not in ("ON", "OFF") and not (
+        previous == "UNKNOWN" and zone.get("state_live") is True
+    ):
         return None
     if previous == current:
         return None
@@ -221,6 +259,11 @@ class Gc2Snapshot:
                 return self.users.pop(user_id, None) is not None
             value = _json_object(payload)
             if value is None:
+                return False
+            # Firmware before 0.10.1 published a zone poll as a user action.
+            if value.get("origin") == "panel" and "bypass_zone_" in str(
+                value.get("last_action", "")
+            ):
                 return False
             value["id"] = user_id
             if value == self.users.get(user_id):

@@ -11,27 +11,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import Gc2ConfigEntry
 from .entity import Gc2Entity
-
-
-def _device_class(zone: dict[str, Any]) -> BinarySensorDeviceClass:
-    text = f"{zone.get('name', '')} {zone.get('zone_type', '')}".lower()
-    if "carbon monoxide" in text:
-        return BinarySensorDeviceClass.CO
-    if "smoke" in text or "fire" in text:
-        return BinarySensorDeviceClass.SMOKE
-    if "water" in text or "flood" in text:
-        return BinarySensorDeviceClass.MOISTURE
-    if "gas" in text:
-        return BinarySensorDeviceClass.GAS
-    if "motion" in text or "interior" in text:
-        return BinarySensorDeviceClass.MOTION
-    if "window" in text:
-        return BinarySensorDeviceClass.WINDOW
-    if "garage" in text:
-        return BinarySensorDeviceClass.GARAGE_DOOR
-    if any(value in text for value in ("door", "entry", "gate")):
-        return BinarySensorDeviceClass.DOOR
-    return BinarySensorDeviceClass.OPENING
+from .models import zone_device_class
 
 
 async def async_setup_entry(
@@ -129,7 +109,7 @@ class Gc2Zone(Gc2Entity, BinarySensorEntity):
 
     @property
     def device_class(self) -> BinarySensorDeviceClass:
-        return _device_class(self.zone)
+        return BinarySensorDeviceClass(zone_device_class(self.zone))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

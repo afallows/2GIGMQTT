@@ -51,6 +51,9 @@ struct Gc2ZoneSnapshot {
     uint8_t input = 0;
     bool stateKnown = false;
     bool open = false;
+    // The panel printed this change as it happened, rather than reporting an
+    // existing state in a poll or a sensor's routine check-in.
+    bool stateLive = false;
     bool bypassKnown = false;
     bool bypassed = false;
     uint8_t bypassUser = 0;
@@ -96,6 +99,7 @@ class Gc2State {
     struct ZoneTransition {
         uint8_t zone;
         bool open;
+        bool live;
     };
 
     void notePanelLine(bool recognized);
@@ -103,7 +107,9 @@ class Gc2State {
                           uint8_t statusChange, Gc2ZoneKind kind);
     // fromPoll marks the periodic `zones` read. A poll that disagrees with
     // the live-tracked state means a live line was missed; that is counted.
-    void recordZoneState(uint8_t zone, bool open, bool fromPoll = false);
+    // live is false when a sensor merely repeats its state at check-in.
+    void recordZoneState(uint8_t zone, bool open, bool fromPoll = false,
+                         bool live = true);
     void recordZoneBattery(uint8_t zone, bool low);
     void recordZoneTamper(uint8_t zone, bool tampered);
     void recordZoneSupervision(uint8_t zone, bool lost);
@@ -259,7 +265,7 @@ class Gc2State {
 
     uint32_t newRevision();
     void queueEvent(const String& event);
-    void queueZoneTransition(uint8_t zone, bool open);
+    void queueZoneTransition(uint8_t zone, bool open, bool live);
     void recordZoneTrouble(uint8_t zone, bool active, bool tamper,
                            bool supervisionLost, const String& summary);
 };

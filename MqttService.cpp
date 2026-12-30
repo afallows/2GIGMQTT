@@ -373,7 +373,7 @@ void MqttService::publishNext() {
     // Assistant as ON followed by OFF instead of one unchanged message.
     Gc2State::ZoneTransition transition;
     if (state_.peekZoneTransition(transition)) {
-        if (publishZoneState(transition.zone, &transition.open)) {
+        if (publishZoneState(transition.zone, &transition)) {
             state_.popZoneTransition();
             const Gc2ZoneSnapshot& zone = state_.zone(transition.zone);
             if (zone.open == transition.open) {
@@ -1061,16 +1061,19 @@ bool MqttService::publishAlarmMemoryState() {
 }
 
 bool MqttService::publishZoneState(uint8_t zoneNumber,
-                                   const bool* stateOverride) {
+                                   const Gc2State::ZoneTransition* transition) {
     const Gc2ZoneSnapshot& zone = state_.zone(zoneNumber);
     char number[3];
     snprintf(number, sizeof(number), "%02u", zoneNumber);
-    const bool open = stateOverride != nullptr ? *stateOverride : zone.open;
+    const bool open = transition != nullptr ? transition->open : zone.open;
+    const bool live = transition != nullptr ? transition->live : zone.stateLive;
     String payload = F("{\"state\":\"");
-    payload += (zone.stateKnown || stateOverride != nullptr)
+    payload += (zone.stateKnown || transition != nullptr)
                    ? (open ? F("ON") : F("OFF"))
                    : F("UNKNOWN");
-    payload += F("\",\"name\":\"");
+    payload += F("\",\"state_live\":");
+    payload += live ? F("true") : F("false");
+    payload += F(",\"name\":\"");
     payload += jsonEscape(zone.name);
     payload += F("\",\"zone_type\":\"");
     payload += jsonEscape(zone.zoneType);
@@ -1122,7 +1125,8 @@ bool MqttService::publishZoneState(uint8_t zoneNumber,
         return false;
     }
 
-    if (zone.bypassKnown) {
+    // A `zones` poll reports each zone's bypass state, not something a user did.
+    if (zone.bypassKnown && zone.bypassType != "snapshot") {
         char userNumber[4];
         snprintf(userNumber, sizeof(userNumber), "%03u", zone.bypassUser);
         String userPayload = F("{\"id\":");

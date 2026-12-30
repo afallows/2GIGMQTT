@@ -28,7 +28,7 @@ public repository.
 - Shows the integration's dedicated alarm and zone event entities in Home
   Assistant's native Activity timeline. Supervisory-only updates, initial
   synchronization, and unavailable/available recovery transitions are omitted.
-  The dashboard selects only the bridge's `event.2gig_gc2_bridge_*` entities,
+  The dashboard selects only the integration's `event` entities,
   excluding the raw binary sensors and their startup/supervisory updates.
   Card Mod colors ordinary/restored events Home Assistant blue, armed states green,
   active/open events amber, and alarm or environmental danger events red.
@@ -75,6 +75,21 @@ Copy both of these pieces:
 
 If the existing dashboard already has `button_card_templates`, merge the GC2
 templates into that existing map instead of adding a second top-level key.
+
+## More than one GC2
+
+The dashboard shows every GC2 it finds, which is right for one panel. With two
+or more, give each panel its own view so their zones and controls never mix:
+
+1. Open the panel under **Settings > Devices & services > 2GIG GC2 Panel**. The
+   device ID is the last part of the page's address.
+2. In that panel's view, replace every `device: "*"` with
+   `device: "<device ID>"`, and `{% set device = '*' %}` with
+   `{% set device = '<device ID>' %}`.
+3. Copy the view for each further panel, give it its own `title` and `path`,
+   and use that panel's device ID.
+
+The zone totals in the banner always count only the banner's own panel.
 
 ## Site-specific controls
 

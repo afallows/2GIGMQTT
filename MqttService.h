@@ -103,7 +103,8 @@ class MqttService {
     bool publishTroubleEntry(uint8_t slot);
     bool publishPanelSecurityState();
     bool publishAlarmMemoryState();
-    bool publishZoneState(uint8_t zone, const bool* stateOverride = nullptr);
+    bool publishZoneState(uint8_t zone,
+                          const Gc2State::ZoneTransition* transition = nullptr);
     bool publishDiagnostics();
     bool publishBaudState();
     bool publishRetained(const String& suffix, const String& payload);

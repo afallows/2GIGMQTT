@@ -9,7 +9,7 @@ namespace AppConfig {
 // kFirmwareVersion with every upload: besides naming the build, changing this
 // header forces the build timestamp in DeviceIdentity.cpp to be recompiled.
 constexpr char kFirmwareName[] = "GC2_BRIDGE";
-constexpr char kFirmwareVersion[] = "0.10.0";
+constexpr char kFirmwareVersion[] = "0.10.1";
 
 // Waveshare ESP32-S3-Zero. UART1 is routed away from UART0's boot-log pins so
 // startup output cannot be interpreted as a command by the panel.

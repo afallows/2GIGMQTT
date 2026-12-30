@@ -68,7 +68,10 @@ void Gc2State::recordZonePacket(uint8_t number, uint32_t rfId,
             break;
         }
     }
-    if (loopMask != 0) recordZoneState(number, (status & loopMask) != 0);
+    if (loopMask != 0) {
+        recordZoneState(number, (status & loopMask) != 0, false,
+                        (statusChange & loopMask) != 0);
+    }
     recordZoneBattery(number, (status & 0x08U) != 0);
     // Keyfob slots carry button codes in this byte, so only decode the cover
     // switch for zones programmed on a real sensor loop.
@@ -77,7 +80,8 @@ void Gc2State::recordZonePacket(uint8_t number, uint32_t rfId,
     }
 }
 
-void Gc2State::recordZoneState(uint8_t number, bool open, bool fromPoll) {
+void Gc2State::recordZoneState(uint8_t number, bool open, bool fromPoll,
+                               bool live) {
     if (number == 0 || number >= kMaxZones) return;
     Gc2ZoneSnapshot& target = zones_[number];
     const bool changed = !target.stateKnown || target.open != open;
@@ -93,8 +97,9 @@ void Gc2State::recordZoneState(uint8_t number, bool open, bool fromPoll) {
     target.lastSeenMs = millis();
     if (!changed) return;
 
+    target.stateLive = live && !fromPoll;
     target.revision = newRevision();
-    queueZoneTransition(number, open);
+    queueZoneTransition(number, open, target.stateLive);
     String event = F("{\"type\":\"zone\",\"zone\":");
     event += number;
     event += F(",\"state\":\"");
@@ -596,13 +601,13 @@ void Gc2State::popZoneTransition() {
     if (!zoneTransitions_.empty()) zoneTransitions_.pop_front();
 }
 
-void Gc2State::queueZoneTransition(uint8_t zone, bool open) {
+void Gc2State::queueZoneTransition(uint8_t zone, bool open, bool live) {
     if (zoneTransitions_.size() >= kMaxQueuedZoneTransitions) {
         zoneTransitions_.pop_front();
         ++droppedEventCount_;
         diagnosticRevision_ = newRevision();
     }
-    zoneTransitions_.push_back(ZoneTransition{zone, open});
+    zoneTransitions_.push_back(ZoneTransition{zone, open, live});
 }
 
 void Gc2State::recordZoneTamper(uint8_t number, bool tampered) {

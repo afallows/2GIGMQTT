@@ -107,7 +107,8 @@ button_card_templates:
       summary: >
         [[[
           const zones = Object.values(states).filter((item) =>
-            item.entity_id.startsWith("binary_sensor.") && item.attributes.zone_type !== undefined
+            item.entity_id.startsWith("binary_sensor.") && item.attributes.zone_type !== undefined &&
+            hass.entities[item.entity_id]?.device_id === hass.entities[entity.entity_id]?.device_id
           );
           const issues = zones.filter((item) =>
             item.attributes.battery_low || item.attributes.supervision_lost ||
@@ -120,7 +121,8 @@ button_card_templates:
       stats: >
         [[[
           const zones = Object.values(states).filter((item) =>
-            item.entity_id.startsWith("binary_sensor.") && item.attributes.zone_type !== undefined
+            item.entity_id.startsWith("binary_sensor.") && item.attributes.zone_type !== undefined &&
+            hass.entities[item.entity_id]?.device_id === hass.entities[entity.entity_id]?.device_id
           );
           const active = zones.filter((item) => item.state === "on").length;
           const bypassed = zones.filter((item) => item.attributes.bypassed).length;
@@ -627,6 +629,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: alarm_control_panel
                   options:
                     type: custom:button-card
@@ -645,6 +648,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: alarm_control_panel
                   options:
                     type: horizontal-stack
@@ -697,6 +701,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   state: "on"
                   attributes:
@@ -705,6 +710,7 @@ views:
                     type: custom:button-card
                     template: gc2_attention_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -713,6 +719,7 @@ views:
                     type: custom:button-card
                     template: gc2_attention_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -721,6 +728,7 @@ views:
                     type: custom:button-card
                     template: gc2_attention_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -729,6 +737,7 @@ views:
                     type: custom:button-card
                     template: gc2_attention_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -737,6 +746,7 @@ views:
                     type: custom:button-card
                     template: gc2_attention_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   state: "on"
                   name: "/(Panel trouble|Panel tamper|Siren tamper|RF jamming|AC power loss|Communication failure|Panel reset required|Latched alarm memory)$/"
@@ -767,7 +777,9 @@ views:
               state_color: true
             filter:
               template: >
-                {% set gc2 = integration_entities('gc2_panel') %}
+                {% set device = '*' %}
+                {% set gc2 = integration_entities('gc2_panel') if device == '*'
+                    else device_entities(device) %}
                 {% set presets = gc2
                   | select('match', '^select\\.')
                   | select('search', 'chime_and_announcement_volume_preset$')
@@ -786,83 +798,98 @@ views:
                 {{ ns.rows }}
               include:
                 - integration: gc2_panel
+                  device: "*"
                   name: "/Backup battery$/"
                   options:
                     name: Backup battery
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   name: "/Backup battery voltage$/"
                   options:
                     name: Backup battery voltage
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   name: "/Command status$/"
                   options:
                     name: Command status
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   name: "/Debug unlock$/"
                   options:
                     name: Debug unlock
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   name: "/Trouble count$/"
                   options:
                     name: Trouble count
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   name: "/UART baud$/"
                   options:
                     name: UART baud
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   name: "/Unacknowledged troubles$/"
                   options:
                     name: Unacknowledged troubles
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   name: "/AC power loss$/"
                   options:
                     name: AC power loss
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   name: "/Communication failure$/"
                   options:
                     name: Communication failure
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   name: "/Latched alarm memory$/"
                   options:
                     name: Latched alarm memory
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   name: "/Panel reset required$/"
                   options:
                     name: Panel reset required
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   name: "/Panel tamper$/"
                   options:
                     name: Panel tamper
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   name: "/Panel trouble$/"
                   options:
                     name: Panel trouble
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   name: "/RF jamming$/"
                   options:
                     name: RF jamming
                     secondary_info: last-changed
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   name: "/Siren tamper$/"
                   options:
@@ -953,7 +980,9 @@ views:
             card_param: entities
             filter:
               include:
-                - entity_id: "event.2gig_gc2_bridge_*"
+                - integration: gc2_panel
+                  device: "*"
+                  domain: event
             unique: true
             sort:
               method: name
@@ -983,6 +1012,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -991,6 +1021,7 @@ views:
                     type: custom:button-card
                     template: gc2_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1023,6 +1054,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1053,6 +1085,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1085,6 +1118,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1118,6 +1152,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1126,6 +1161,7 @@ views:
                     type: custom:button-card
                     template: gc2_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1134,6 +1170,7 @@ views:
                     type: custom:button-card
                     template: gc2_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1142,6 +1179,7 @@ views:
                     type: custom:button-card
                     template: gc2_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1176,6 +1214,7 @@ views:
             filter:
               include:
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"
@@ -1184,6 +1223,7 @@ views:
                     type: custom:button-card
                     template: gc2_zone
                 - integration: gc2_panel
+                  device: "*"
                   domain: binary_sensor
                   attributes:
                     zone_type: "*"

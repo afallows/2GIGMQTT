@@ -848,7 +848,11 @@ bool PanelBridge::requestAlarmCommand(AlarmCommand command) {
             break;
         case AlarmCommand::ArmAway:
             requestedAction = F("arm_away");
-            requestedText = F("arm_away 0");
+            // Plain arm_away becomes Stay when no exit door opens during the
+            // exit delay (the panel's auto-stay feature). 0x800 marks the
+            // request remote, which skips auto-stay; 0x200 keeps the normal
+            // exit delay that a remote request would otherwise skip.
+            requestedText = F("arm_flags 0 A00");
             break;
         case AlarmCommand::Disarm:
             requestedAction = F("disarm");

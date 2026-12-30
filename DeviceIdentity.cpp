@@ -2,6 +2,8 @@
 
 #include <esp_mac.h>
 
+#include "AppConfig.h"
+
 namespace {
 bool initialized = false;
 String macHexValue;
@@ -87,6 +89,13 @@ const String& displayName() {
 const String& legacyMqttDeviceId() {
     initialize();
     return legacyMqttDeviceIdValue;
+}
+
+const char* firmwareBuild() { return __DATE__ " " __TIME__; }
+
+String firmwareString() {
+    return String(AppConfig::kFirmwareName) + " v" +
+           AppConfig::kFirmwareVersion + " (built " + firmwareBuild() + ')';
 }
 
 }  // namespace DeviceIdentity

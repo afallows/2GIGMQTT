@@ -45,11 +45,12 @@ labels are used only when no programmed name can be decoded; their internal
 
 Default pin assignments are in `AppConfig.h`:
 
-| ESP32-S3-Zero | Connect to GC2 |
-|---|---|
-| GPIO5 (ESP RX) | Panel TX |
-| GPIO6 (ESP TX) | Panel RX |
-| GND | Panel ground |
+| J4 signal    | ESP32-S3-Zero pin | My wire colour |
+|--------------|-------------------|----------------|
+| 3.3 V        | 3V3      | Yellow         |
+| GND          | GND               | Green          |
+| TX (output)  | GPIO5 (ESP RX)    | Purple         |
+| RX (input)   | GPIO6 (ESP TX)    | Red            |
 
 On the GC2 the UART is the white 4-pin connector **J4**, on the back of the
 board near TP2 and TP3. The development unit is wired as follows; the pin order

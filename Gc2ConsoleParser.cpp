@@ -406,6 +406,17 @@ bool Gc2ConsoleParser::parseAlarmMemory(const String& line) {
 bool Gc2ConsoleParser::parseAlarmState(const String& line) {
     const int marker = line.indexOf("alarm_set_state:");
     if (marker < 0) return false;
+    if (line.indexOf("switching to armed stay", marker) >= 0) {
+        // Auto-stay: printed just after "ARMING --> ARMED" when an Away arm
+        // saw no exit door open. Do not rely on the spoken phrase for this;
+        // it would leave Away showing while interior zones are ignored.
+        pendingAlarmMode_ = F("stay");
+        pendingAlarmFlags_ |= 0x0404U;
+        state_.recordAlarmState("armed_home", pendingAlarmMode_,
+                                pendingAlarmOrigin_, pendingAlarmUser_,
+                                pendingAlarmFlags_);
+        return true;
+    }
     const int arrow = line.indexOf("-->", marker);
     if (arrow < 0) return false;
     const String next = normalizeState(line.substring(arrow + 3));

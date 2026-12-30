@@ -12,5 +12,7 @@ const String& setupSsid();
 const String& mqttDeviceId();
 const String& displayName();
 const String& legacyMqttDeviceId();
+const char* firmwareBuild();  // "<date> <time>" this image was compiled
+String firmwareString();      // "GC2_BRIDGE v0.9.3 (built <date> <time>)"
 
 }  // namespace DeviceIdentity

@@ -6,7 +6,6 @@
 
 namespace {
 constexpr char kHomeAssistantStatusTopic[] = "homeassistant/status";
-constexpr char kFirmwareRelease[] = "0.9.2";
 constexpr char kTransportSchema[] = "gc2-mqtt-v1";
 constexpr char const* kBaseDiscoveryObjectIds[] = {
     "panel_state",   "battery_state", "battery_voltage",
@@ -560,9 +559,14 @@ bool MqttService::publishManifest() {
     payload += F("\",\"root_topic\":\"");
     payload += jsonEscape(rootTopic_);
     payload += F("\",\"bridge_firmware\":\"");
-    payload += kFirmwareRelease;
+    payload += AppConfig::kFirmwareVersion;
+    payload += F("\",\"bridge_build\":\"");
+    payload += DeviceIdentity::firmwareBuild();
     payload += F("\",\"max_zones\":74,\"capabilities\":{\"alarm_control\":true,\"zone_bypass\":true,\"zone_inventory\":true,\"zone_battery\":true,\"zone_trouble\":true,\"panel_security\":true,\"alarm_memory\":true,\"observed_users\":true,\"uart_baud_control\":true,\"sounder_volume_control\":true,\"zone_chime_control\":true}}");
     if (!publishRetained("manifest", payload)) return false;
+    if (!publishRetained("version", DeviceIdentity::firmwareString())) {
+        return false;
+    }
 
     // This stable discovery address lets Home Assistant offer the bridge even
     // when the configured telemetry base topic is customized.
@@ -667,7 +671,7 @@ bool MqttService::publishAlarmDiscovery() {
     payload += F("\"device\":");
     payload += deviceJson();
     payload += F(",\"origin\":{\"name\":\"2GIGMQTT\",\"sw\":\"");
-    payload += kFirmwareRelease;
+    payload += AppConfig::kFirmwareVersion;
     payload += F("\"}}");
 
     const String topic = String("homeassistant/alarm_control_panel/") +
@@ -748,7 +752,7 @@ bool MqttService::publishZoneBypassDiscovery(uint8_t zoneNumber) {
     payload += F("\",\"device\":");
     payload += deviceJson();
     payload += F(",\"origin\":{\"name\":\"2GIGMQTT\",\"sw\":\"");
-    payload += kFirmwareRelease;
+    payload += AppConfig::kFirmwareVersion;
     payload += F("\"}}");
 
     const String topic = String("homeassistant/switch/") + deviceId_ +
@@ -820,7 +824,7 @@ bool MqttService::publishDiscovery(
     payload += F(",\"dev\":");
     payload += deviceJson();
     payload += F(",\"o\":{\"name\":\"2GIGMQTT\",\"sw\":\"");
-    payload += kFirmwareRelease;
+    payload += AppConfig::kFirmwareVersion;
     payload += F("\"}}");
 
     const String discoveryTopic = String("homeassistant/") + component + '/' +
@@ -1153,7 +1157,7 @@ String MqttService::deviceJson() const {
     json += F("\"],\"name\":\"");
     json += jsonEscape(DeviceIdentity::displayName());
     json += F("\",\"mf\":\"2GIG / Waveshare\",\"mdl\":\"ESP32-S3 UART Bridge\",\"sw\":\"");
-    json += kFirmwareRelease;
+    json += AppConfig::kFirmwareVersion;
     json += F("\"}");
     return json;
 }

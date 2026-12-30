@@ -28,6 +28,13 @@ class Gc2SensorSpec:
     category: EntityCategory | None = EntityCategory.DIAGNOSTIC
 
 
+def _bridge_firmware(data: Gc2Snapshot) -> str | None:
+    """Return the bridge version, with its build time when it reports one."""
+    version = data.manifest.get("bridge_firmware")
+    build = data.manifest.get("bridge_build")
+    return f"{version} (built {build})" if version and build else version
+
+
 _SENSORS = (
     Gc2SensorSpec("battery_state", "Backup battery", lambda data: data.battery.get("state"), lambda data: dict(data.battery)),
     Gc2SensorSpec(
@@ -39,6 +46,7 @@ _SENSORS = (
         state_class=SensorStateClass.MEASUREMENT,
     ),
     Gc2SensorSpec("panel_firmware", "Panel firmware", lambda data: data.firmware.get("version"), lambda data: dict(data.firmware)),
+    Gc2SensorSpec("bridge_firmware", "Bridge firmware", _bridge_firmware),
     Gc2SensorSpec("uart_baud", "UART baud", lambda data: data.baud),
     Gc2SensorSpec("last_action_origin", "Last alarm action origin", lambda data: data.panel.get("origin"), lambda data: dict(data.panel)),
     Gc2SensorSpec("last_action_user", "Last alarm user ID", lambda data: data.panel.get("user")),

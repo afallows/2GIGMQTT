@@ -187,6 +187,7 @@ topic, topics resemble:
 ```text
 2gig/gc2/gc2_bridge_aabbccddeeff/availability
 2gig/gc2/gc2_bridge_aabbccddeeff/manifest
+2gig/gc2/gc2_bridge_aabbccddeeff/version
 2gig/gc2/gc2_bridge_aabbccddeeff/panel/state
 2gig/gc2/gc2_bridge_aabbccddeeff/panel/status
 2gig/gc2/gc2_bridge_aabbccddeeff/panel/security
@@ -285,7 +286,7 @@ After baud detection, the bridge obtains the panel's daily debug unlock and
 keeps that session available. It verifies `debug_lock_state` with `panel_misc`
 every 5 minutes and runs the full unlock sequence again if the panel reports
 locked; a failed attempt is retried after 30 seconds. MQTT control can therefore
-send its single allow-listed command (`arm_stay 0`, `arm_away 0`, or `disarm 0`)
+send its single allow-listed command (`arm_stay 0`, `arm_flags 0 A00`, or `disarm 0`)
 as soon as unlock is confirmed, without a per-command unlock/relock delay. The
 result is retained on `panel/command_status`. `submitted` means the panel
 command was transmitted; the actual result is determined only from subsequent

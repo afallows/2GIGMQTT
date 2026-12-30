@@ -1,8 +1,69 @@
 # Complete Lovelace raw configuration for a GC2-focused security dashboard.
-# Requires the HACS frontend cards "Button Card" and "Auto Entities".
+# Requires the HACS frontend cards "Button Card", "Auto Entities", and "Card Mod".
 # See home_assistant/README.md before installing.
 
 button_card_templates:
+  gc2_hero_control:
+    show_icon: true
+    show_name: true
+    show_state: true
+    tap_action:
+      action: more-info
+    hold_action:
+      action: none
+    state_display: >
+      [[[
+        const labels = {
+          on: "On",
+          off: "Off",
+          locked: "Locked",
+          unlocked: "Unlocked",
+          locking: "Locking…",
+          unlocking: "Unlocking…",
+          jammed: "Jammed",
+          unavailable: "Unavailable"
+        };
+        return labels[entity.state] || entity.state;
+      ]]]
+    styles:
+      grid:
+        - grid-template-areas: '"i" "n" "s"'
+        - grid-template-rows: 36px min-content min-content
+      card:
+        - min-height: 94px
+        - padding: 12px 8px
+        - border-radius: 18px
+        - background: rgba(255,255,255,.08)
+        - border: 1px solid rgba(255,255,255,.11)
+        - box-shadow: 0 10px 24px rgba(0,0,0,.16)
+      icon:
+        - width: 28px
+        - color: >
+            [[[
+              if (["unknown", "unavailable"].includes(entity.state))
+                return "rgba(255,255,255,.35)";
+              const domain = entity.entity_id.split(".")[0];
+              if (domain === "lock")
+                return entity.state === "locked" ? "#7ee2c1" : "#ff727b";
+              if (domain === "input_boolean")
+                return entity.state === "on" ? "#ffc761" : "rgba(255,255,255,.45)";
+              if (domain === "switch")
+                return entity.state === "on" ? "#ffc761" : "#7ee2c1";
+              return "#79cdf4";
+            ]]]
+      name:
+        - justify-self: center
+        - padding-top: 5px
+        - font-size: 11px
+        - font-weight: 700
+        - color: white
+        - white-space: normal
+      state:
+        - justify-self: center
+        - padding-top: 3px
+        - font-size: 10px
+        - font-weight: 600
+        - color: rgba(255,255,255,.68)
   gc2_alarm_status:
     show_icon: true
     show_name: true
@@ -81,14 +142,40 @@ button_card_templates:
             ${chip("mdi:alert-circle-outline", issues, "Issues", issues ? "#ff727b" : "#7ee2c1")}
           </div>`;
         ]]]
+      quick_controls:
+        card:
+          type: grid
+          columns: 4
+          square: false
+          cards:
+            - type: custom:button-card
+              entity: input_boolean.autolock_enable
+              template: gc2_hero_control
+              name: Auto lock
+              icon: mdi:shield-lock-outline
+            - type: custom:button-card
+              entity: lock.smart_code_with_home_connect_technology
+              template: gc2_hero_control
+              name: Front door
+              icon: mdi:lock
+            - type: custom:button-card
+              entity: lock.touchpad_electronic_deadbolt
+              template: gc2_hero_control
+              name: Garage door
+              icon: mdi:lock
+            - type: custom:button-card
+              entity: switch.valve_controller_1
+              template: gc2_hero_control
+              name: Water shutoff
+              icon: mdi:pipe-valve
     tap_action:
       action: more-info
     hold_action:
       action: more-info
     styles:
       grid:
-        - grid-template-areas: '"eyebrow eyebrow" "i s" "i n" "i summary" "i l" "stats stats"'
-        - grid-template-columns: 104px 1fr
+        - grid-template-areas: '"eyebrow eyebrow quick_controls" "i s quick_controls" "i n quick_controls" "i summary quick_controls" "i l quick_controls" "stats stats quick_controls"'
+        - grid-template-columns: 104px minmax(270px, 1fr) minmax(420px, 520px)
         - grid-template-rows: min-content min-content min-content min-content min-content min-content
       card:
         - min-height: 255px
@@ -159,6 +246,10 @@ button_card_templates:
         stats:
           - justify-self: stretch
           - padding-top: 24px
+        quick_controls:
+          - justify-self: stretch
+          - align-self: center
+          - padding-left: 28px
 
   gc2_zone:
     show_icon: true
@@ -800,11 +891,69 @@ views:
               type: logbook
               hours_to_show: 24
               name_detail: entity
+              card_mod:
+                style:
+                  "ha-logbook $":
+                    "ha-logbook-renderer $":
+                      "ha-logbook-entry $": |
+                        .entry:has(.value[title="closed" i]) .dot,
+                        .entry:has(.value[title="clear" i]) .dot,
+                        .entry:has(.value[title="dry" i]) .dot,
+                        .entry:has(.value[title="normal" i]) .dot,
+                        .entry:has(.value[title="idle" i]) .dot,
+                        .entry:has(.value[title="disarmed" i]) .dot {
+                          --node-color: var(--primary-color) !important;
+                        }
+                        .entry:has(.value[title="closed" i]) .value,
+                        .entry:has(.value[title="clear" i]) .value,
+                        .entry:has(.value[title="dry" i]) .value,
+                        .entry:has(.value[title="normal" i]) .value,
+                        .entry:has(.value[title="idle" i]) .value,
+                        .entry:has(.value[title="disarmed" i]) .value {
+                          color: var(--primary-color);
+                        }
+                        .entry:has(.value[title^="armed" i]) .dot {
+                          --node-color: var(--success-color) !important;
+                        }
+                        .entry:has(.value[title^="armed" i]) .value {
+                          color: var(--success-color);
+                        }
+                        .entry:has(.value[title="opened" i]) .dot,
+                        .entry:has(.value[title="detected" i]) .dot,
+                        .entry:has(.value[title="arming" i]) .dot,
+                        .entry:has(.value[title="pending" i]) .dot,
+                        .entry:has(.value[title="active" i]) .dot {
+                          --node-color: var(--warning-color) !important;
+                        }
+                        .entry:has(.value[title="opened" i]) .value,
+                        .entry:has(.value[title="detected" i]) .value,
+                        .entry:has(.value[title="arming" i]) .value,
+                        .entry:has(.value[title="pending" i]) .value,
+                        .entry:has(.value[title="active" i]) .value {
+                          color: var(--warning-color);
+                        }
+                        .entry:has(.value[title="wet" i]) .dot,
+                        .entry:has(.value[title="smoke" i]) .dot,
+                        .entry:has(.value[title*="carbon" i]) .dot,
+                        .entry:has(.value[title="gas" i]) .dot,
+                        .entry:has(.value[title*="temperature" i]) .dot,
+                        .entry:has(.value[title*="glass" i]) .dot,
+                        .entry:has(.value[title="triggered" i]) .dot {
+                          --node-color: var(--error-color) !important;
+                        }
+                        .entry:has(.value[title="wet" i]) .value,
+                        .entry:has(.value[title="smoke" i]) .value,
+                        .entry:has(.value[title*="carbon" i]) .value,
+                        .entry:has(.value[title="gas" i]) .value,
+                        .entry:has(.value[title*="temperature" i]) .value,
+                        .entry:has(.value[title*="glass" i]) .value,
+                        .entry:has(.value[title="triggered" i]) .value {
+                          color: var(--error-color);
+                        }
             card_param: entities
             filter:
               include:
-                - integration: gc2_panel
-                  domain: event
+                - entity_id: "event.2gig_gc2_bridge_*"
             unique: true
             sort:
               method: name

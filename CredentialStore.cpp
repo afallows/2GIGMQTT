@@ -1,8 +1,8 @@
 #include "CredentialStore.h"
 
 #include <Preferences.h>
+#include <SHA2Builder.h>
 #include <esp_system.h>
-#include <mbedtls/sha256.h>
 
 namespace {
 constexpr char kNamespace[] = "gc2bridge";
@@ -21,20 +21,12 @@ constexpr char kMqttDiscoveryKey[] = "mqDiscover";
 bool CredentialStore::otaPasswordHash(const String& password,
                                       String& output) {
     uint8_t digest[kHashSize] = {};
-    mbedtls_sha256_context context;
-    mbedtls_sha256_init(&context);
-    const bool succeeded =
-        mbedtls_sha256_starts(&context, 0) == 0 &&
-        mbedtls_sha256_update(
-            &context,
-            reinterpret_cast<const unsigned char*>(password.c_str()),
-            password.length()) == 0 &&
-        mbedtls_sha256_finish(&context, digest) == 0;
-    mbedtls_sha256_free(&context);
-    if (!succeeded) {
-        memset(digest, 0, sizeof(digest));
-        return false;
-    }
+    SHA256Builder sha;
+    sha.begin();
+    sha.add(reinterpret_cast<const uint8_t*>(password.c_str()),
+            password.length());
+    sha.calculate();
+    sha.getBytes(digest);
 
     static constexpr char kHex[] = "0123456789abcdef";
     char encoded[kHashSize * 2 + 1];
@@ -53,34 +45,24 @@ bool CredentialStore::deriveHash(const String& password,
                                  const uint8_t salt[kSaltSize],
                                  uint8_t output[kHashSize]) {
     uint8_t digest[kHashSize] = {};
-    mbedtls_sha256_context context;
-    mbedtls_sha256_init(&context);
+    const auto* passwordBytes =
+        reinterpret_cast<const uint8_t*>(password.c_str());
+    SHA256Builder sha;
 
-    if (mbedtls_sha256_starts(&context, 0) != 0 ||
-        mbedtls_sha256_update(&context, salt, kSaltSize) != 0 ||
-        mbedtls_sha256_update(
-            &context, reinterpret_cast<const unsigned char*>(password.c_str()),
-            password.length()) != 0 ||
-        mbedtls_sha256_finish(&context, digest) != 0) {
-        mbedtls_sha256_free(&context);
-        return false;
-    }
+    sha.begin();
+    sha.add(salt, kSaltSize);
+    sha.add(passwordBytes, password.length());
+    sha.calculate();
+    sha.getBytes(digest);
 
     for (uint32_t round = 1; round < kHashRounds; ++round) {
-        if (mbedtls_sha256_starts(&context, 0) != 0 ||
-            mbedtls_sha256_update(&context, digest, sizeof(digest)) != 0 ||
-            mbedtls_sha256_update(&context, salt, kSaltSize) != 0 ||
-            mbedtls_sha256_update(
-                &context,
-                reinterpret_cast<const unsigned char*>(password.c_str()),
-                password.length()) != 0 ||
-            mbedtls_sha256_finish(&context, digest) != 0) {
-            mbedtls_sha256_free(&context);
-            return false;
-        }
+        sha.begin();
+        sha.add(digest, sizeof(digest));
+        sha.add(salt, kSaltSize);
+        sha.add(passwordBytes, password.length());
+        sha.calculate();
+        sha.getBytes(digest);
     }
-
-    mbedtls_sha256_free(&context);
     memcpy(output, digest, sizeof(digest));
     memset(digest, 0, sizeof(digest));
     return true;

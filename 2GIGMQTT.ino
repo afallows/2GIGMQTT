@@ -190,6 +190,7 @@ void setup() {
     delay(250);
     Serial.println();
     Serial.println(F("GC2 UART Bridge starting"));
+    Serial.println(DeviceIdentity::firmwareString());
 
     DeviceIdentity::begin();
     Serial.print(F("[identity] Station MAC: "));

@@ -2,6 +2,8 @@
 
 #include <esp_mac.h>
 
+#include "AppConfig.h"
+
 namespace {
 bool initialized = false;
 String macHexValue;
@@ -17,9 +19,6 @@ void initialize() {
 
     uint8_t mac[6] = {};
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
-        // A factory-programmed station MAC is present on production ESP32-S3
-        // devices. This fixed fallback keeps the failure visible instead of
-        // silently manufacturing an identity that could collide.
         memset(mac, 0, sizeof(mac));
     }
 
@@ -87,6 +86,13 @@ const String& displayName() {
 const String& legacyMqttDeviceId() {
     initialize();
     return legacyMqttDeviceIdValue;
+}
+
+const char* firmwareBuild() { return __DATE__ " " __TIME__; }
+
+String firmwareString() {
+    return String(AppConfig::kFirmwareName) + " v" +
+           AppConfig::kFirmwareVersion + " (built " + firmwareBuild() + ')';
 }
 
 }  // namespace DeviceIdentity

@@ -1,0 +1,377 @@
+[
+  {
+    "id": "5bf25c0644917bb4",
+    "type": "tab",
+    "label": "Z-Wave lock code manager",
+    "disabled": false,
+    "info": "Keeps the Front door (Z-Wave node 13) and Garage Door (Z-Wave node 12) lock code slots synchronized and maps keypad user IDs to names. Edit the user list before deploying."
+  },
+  {
+    "id": "765c3809820117c5",
+    "type": "comment",
+    "z": "5bf25c0644917bb4",
+    "name": "SETUP: edit the user list in both orange Function nodes, then choose your HA server",
+    "info": "Both entity IDs and Z-Wave node IDs are configured. Add your user names, slots, and PINs. Keep PINs as quoted strings so leading zeroes are preserved. This flow manages only the slots listed in Desired lock users; it does not clear any other slots.",
+    "x": 470,
+    "y": 40,
+    "wires": []
+  },
+  {
+    "id": "ca2c6dfb0b07bfbc",
+    "type": "inject",
+    "z": "5bf25c0644917bb4",
+    "name": "At start + every 6 hours",
+    "props": [],
+    "repeat": "21600",
+    "crontab": "",
+    "once": true,
+    "onceDelay": "30",
+    "topic": "",
+    "x": 150,
+    "y": 120,
+    "wires": [
+      [
+        "fce73b5704532378"
+      ]
+    ]
+  },
+  {
+    "id": "51ed9ecdf0d688f7",
+    "type": "inject",
+    "z": "5bf25c0644917bb4",
+    "name": "Check now",
+    "props": [],
+    "repeat": "",
+    "crontab": "",
+    "once": false,
+    "onceDelay": 0.1,
+    "topic": "",
+    "x": 180,
+    "y": 160,
+    "wires": [
+      [
+        "fce73b5704532378"
+      ]
+    ]
+  },
+  {
+    "id": "fce73b5704532378",
+    "type": "function",
+    "z": "5bf25c0644917bb4",
+    "name": "Desired lock users (EDIT ME)",
+    "func": "// The same managed slots are applied independently to both locks.\n// Keep PINs quoted so a code such as 0123 stays four digits.\n// Anyone who can edit/export this flow can read these PINs.\nconst locks = [\n    { name: \"Front door\", entity: \"lock.smart_code_with_home_connect_technology\" },\n    { name: \"Garage Door\", entity: \"lock.touchpad_electronic_deadbolt\" }\n];\n\nconst desired = {\n    \"1\": { name: \"Person 1\", code: \"1111\" },\n    \"2\": { name: \"Person 2\", code: \"2222\" }\n};\n\nfor (const [slot, user] of Object.entries(desired)) {\n    if (!/^\\d+$/.test(slot) || Number(slot) < 1) {\n        node.error(`Invalid code slot: ${slot}`, msg);\n        return null;\n    }\n    if (!/^\\d{4,}$/.test(String(user.code))) {\n        node.error(`PIN for ${user.name} must contain at least four digits`, msg);\n        return null;\n    }\n}\n\nconst checks = locks.map(lock => ({\n    lockEntity: lock.entity,\n    lockName: lock.name,\n    desired,\n    payload: {\n        action: \"zwave_js.get_lock_usercode\",\n        target: { entity_id: [lock.entity] },\n        data: {}\n    }\n}));\n\n// A nested array sends one message per lock through this single output.\nreturn [checks];",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 440,
+    "y": 140,
+    "wires": [
+      [
+        "1f96fe390e48628b"
+      ]
+    ]
+  },
+  {
+    "id": "1f96fe390e48628b",
+    "type": "api-call-service",
+    "z": "5bf25c0644917bb4",
+    "name": "Read physical lock codes",
+    "server": "",
+    "version": 7,
+    "debugenabled": false,
+    "action": "zwave_js.get_lock_usercode",
+    "floorId": [],
+    "areaId": [],
+    "deviceId": [],
+    "entityId": [],
+    "labelId": [],
+    "data": "{}",
+    "dataType": "json",
+    "mergeContext": "",
+    "mustacheAltTags": false,
+    "outputProperties": [
+      {
+        "property": "actualCodes",
+        "propertyType": "msg",
+        "value": "",
+        "valueType": "results"
+      }
+    ],
+    "queue": "none",
+    "blockInputOverrides": false,
+    "domain": "zwave_js",
+    "service": "get_lock_usercode",
+    "x": 730,
+    "y": 140,
+    "wires": [
+      [
+        "2fdc2f80571caee9"
+      ]
+    ]
+  },
+  {
+    "id": "2fdc2f80571caee9",
+    "type": "function",
+    "z": "5bf25c0644917bb4",
+    "name": "Compare desired to physical",
+    "func": "let actual = msg.actualCodes || {};\n\n// Some Home Assistant versions wrap the response by entity ID.\nif (actual[msg.lockEntity] && typeof actual[msg.lockEntity] === \"object\") {\n    actual = actual[msg.lockEntity];\n}\n\nconst updates = [];\nfor (const [slot, wanted] of Object.entries(msg.desired)) {\n    const found = actual[slot];\n    const matches = found && found.in_use === true &&\n        String(found.usercode) === String(wanted.code);\n\n    if (!matches) {\n        updates.push({\n            lockEntity: msg.lockEntity,\n            lockName: msg.lockName,\n            slot: Number(slot),\n            name: wanted.name,\n            code: String(wanted.code),\n            reason: !found || !found.in_use ? \"missing\" : \"different\"\n        });\n    }\n}\n\nconst updateMessages = updates.map(update => ({\n    lockEntity: update.lockEntity,\n    lockName: update.lockName,\n    update,\n    payload: {\n        action: \"zwave_js.set_lock_usercode\",\n        target: { entity_id: [update.lockEntity] },\n        data: { code_slot: update.slot, usercode: update.code }\n    }\n}));\n\nconst summary = {\n    payload: {\n        lock: msg.lockName,\n        entity_id: msg.lockEntity,\n        checked_at: new Date().toISOString(),\n        managed_slots: Object.keys(msg.desired).map(Number),\n        updates_needed: updates.map(item => ({\n            slot: item.slot,\n            name: item.name,\n            reason: item.reason\n        }))\n    }\n};\n\nreturn [updateMessages, summary];",
+    "outputs": 2,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 1010,
+    "y": 140,
+    "wires": [
+      [
+        "8a8d99ac38878a5d"
+      ],
+      [
+        "f4989483d89e0ca6"
+      ]
+    ]
+  },
+  {
+    "id": "8a8d99ac38878a5d",
+    "type": "delay",
+    "z": "5bf25c0644917bb4",
+    "name": "One Z-Wave write / 2 sec",
+    "pauseType": "rate",
+    "timeout": "5",
+    "timeoutUnits": "seconds",
+    "rate": "1",
+    "nbRateUnits": "2",
+    "rateUnits": "second",
+    "randomFirst": "1",
+    "randomLast": "5",
+    "randomUnits": "seconds",
+    "drop": false,
+    "allowrate": false,
+    "outputs": 1,
+    "x": 260,
+    "y": 240,
+    "wires": [
+      [
+        "cd3eb676322211a8"
+      ]
+    ]
+  },
+  {
+    "id": "cd3eb676322211a8",
+    "type": "api-call-service",
+    "z": "5bf25c0644917bb4",
+    "name": "Restore missing/wrong code",
+    "server": "",
+    "version": 7,
+    "debugenabled": false,
+    "action": "zwave_js.set_lock_usercode",
+    "floorId": [],
+    "areaId": [],
+    "deviceId": [],
+    "entityId": [],
+    "labelId": [],
+    "data": "{}",
+    "dataType": "json",
+    "mergeContext": "",
+    "mustacheAltTags": false,
+    "outputProperties": [],
+    "queue": "none",
+    "blockInputOverrides": false,
+    "domain": "zwave_js",
+    "service": "set_lock_usercode",
+    "x": 540,
+    "y": 240,
+    "wires": [
+      [
+        "82b2bbf2656e4008"
+      ]
+    ]
+  },
+  {
+    "id": "82b2bbf2656e4008",
+    "type": "function",
+    "z": "5bf25c0644917bb4",
+    "name": "Safe status (remove PIN)",
+    "func": "msg.payload = {\n    lock: msg.lockName,\n    entity_id: msg.lockEntity,\n    slot: msg.update.slot,\n    name: msg.update.name,\n    corrected: true,\n    corrected_at: new Date().toISOString()\n};\ndelete msg.actualCodes;\ndelete msg.desired;\ndelete msg.update;\nreturn msg;",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 800,
+    "y": 240,
+    "wires": [
+      [
+        "28928470ded4e6f7"
+      ]
+    ]
+  },
+  {
+    "id": "28928470ded4e6f7",
+    "type": "debug",
+    "z": "5bf25c0644917bb4",
+    "name": "Code restored (no PIN logged)",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 1080,
+    "y": 240,
+    "wires": []
+  },
+  {
+    "id": "f4989483d89e0ca6",
+    "type": "debug",
+    "z": "5bf25c0644917bb4",
+    "name": "Reconciliation summary (no PINs)",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 1290,
+    "y": 160,
+    "wires": []
+  },
+  {
+    "id": "9688d342f25e076e",
+    "type": "comment",
+    "z": "5bf25c0644917bb4",
+    "name": "Keypad event -> person's name (PIN is never included)",
+    "info": "Use the output of Mapped keypad event for notifications, alarm actions, or history. Events are filtered by Z-Wave node ID: Garage 12 and Front 13.",
+    "x": 280,
+    "y": 340,
+    "wires": []
+  },
+  {
+    "id": "be97d39403b7d78c",
+    "type": "server-events",
+    "z": "5bf25c0644917bb4",
+    "name": "Z-Wave notifications",
+    "server": "",
+    "version": 3,
+    "exposeAsEntityConfig": "",
+    "eventType": "zwave_js_notification",
+    "eventData": "",
+    "waitForRunning": true,
+    "outputProperties": [
+      {
+        "property": "payload",
+        "propertyType": "msg",
+        "value": "",
+        "valueType": "eventData"
+      }
+    ],
+    "x": 190,
+    "y": 400,
+    "wires": [
+      [
+        "67de4f840c1db248"
+      ]
+    ]
+  },
+  {
+    "id": "67de4f840c1db248",
+    "type": "function",
+    "z": "5bf25c0644917bb4",
+    "name": "Map code slot to name (EDIT ME)",
+    "func": "// Z-Wave node IDs from Z-Wave JS UI.\n// Update these only if a lock is excluded and included again with a new node ID.\nconst locksByNodeId = {\n    \"12\": {\n        name: \"Garage Lock\",\n        entity: \"lock.touchpad_electronic_deadbolt\",\n        location: \"Garage\"\n    },\n    \"13\": {\n        name: \"Front Lock\",\n        entity: \"lock.smart_code_with_home_connect_technology\",\n        location: \"Front Door\"\n    }\n};\n\n// Keep this slot-to-name list aligned with Desired lock users above.\nconst namesBySlot = {\n    \"1\": \"Person 1\",\n    \"2\": \"Person 2\"\n};\n\nconst event = msg.payload || {};\nconst lock = locksByNodeId[String(event.node_id)];\nif (!lock) return null;\n\nconst rawSlot = event.parameters?.userId ?? event.parameters?.user_id;\nif (rawSlot === undefined || rawSlot === null) return null;\n\nconst slot = Number(rawSlot);\nmsg.payload = {\n    lock: lock.name,\n    location: lock.location,\n    entity_id: lock.entity,\n    zwave_node_id: Number(event.node_id),\n    event_label: event.event_label || event.label || \"Z-Wave lock event\",\n    code_slot: slot,\n    user_name: namesBySlot[String(slot)] || `Unknown slot ${slot}`,\n    occurred_at: new Date().toISOString()\n};\nreturn msg;",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 500,
+    "y": 400,
+    "wires": [
+      [
+        "714b0a7962964927"
+      ]
+    ]
+  },
+  {
+    "id": "714b0a7962964927",
+    "type": "debug",
+    "z": "5bf25c0644917bb4",
+    "name": "Mapped keypad event",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 770,
+    "y": 400,
+    "wires": []
+  },
+  {
+    "id": "e5017dfd79e2c59c",
+    "type": "catch",
+    "z": "5bf25c0644917bb4",
+    "name": "Catch lock manager errors",
+    "scope": [
+      "1f96fe390e48628b",
+      "cd3eb676322211a8"
+    ],
+    "uncaught": false,
+    "x": 170,
+    "y": 300,
+    "wires": [
+      [
+        "3f08cb9c8cf5f6de"
+      ]
+    ]
+  },
+  {
+    "id": "3f08cb9c8cf5f6de",
+    "type": "function",
+    "z": "5bf25c0644917bb4",
+    "name": "Sanitize error",
+    "func": "const sourceName = msg.error?.source?.name || \"lock manager\";\nconst message = msg.error?.message || \"Unknown error\";\nmsg.payload = { source: sourceName, error: message, at: new Date().toISOString() };\ndelete msg.actualCodes;\ndelete msg.desired;\ndelete msg.update;\ndelete msg.error;\nreturn msg;",
+    "outputs": 1,
+    "timeout": 0,
+    "noerr": 0,
+    "initialize": "",
+    "finalize": "",
+    "libs": [],
+    "x": 400,
+    "y": 300,
+    "wires": [
+      [
+        "d2e7b8d99f2cd233"
+      ]
+    ]
+  },
+  {
+    "id": "d2e7b8d99f2cd233",
+    "type": "debug",
+    "z": "5bf25c0644917bb4",
+    "name": "Lock manager error (no PINs)",
+    "active": true,
+    "tosidebar": true,
+    "console": false,
+    "tostatus": false,
+    "complete": "payload",
+    "targetType": "msg",
+    "statusVal": "",
+    "statusType": "auto",
+    "x": 660,
+    "y": 300,
+    "wires": []
+  }
+]

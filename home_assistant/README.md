@@ -22,9 +22,16 @@ public repository.
   explicit confirmation; bypassed zones remain in Attention until restored.
 - Presents a full-width alarm overview with live totals for active, bypassed,
   and unhealthy zones plus dedicated Stay, Away, and Disarm actions.
+- Adds compact Auto Lock, Front Door, Garage Door, and Water Shutoff status
+  controls to the alarm hero; selecting one opens its standard Home Assistant
+  control dialog to prevent accidental unlock or valve actions.
 - Shows the integration's dedicated alarm and zone event entities in Home
   Assistant's native Activity timeline. Supervisory-only updates, initial
   synchronization, and unavailable/available recovery transitions are omitted.
+  The dashboard selects only the bridge's `event.2gig_gc2_bridge_*` entities,
+  excluding the raw binary sensors and their startup/supervisory updates.
+  Card Mod colors ordinary/restored events Home Assistant blue, armed states green,
+  active/open events amber, and alarm or environmental danger events red.
 - Includes panel diagnostics and a GC2 chime/announcement volume preset
   dropdown for 0%, 10%, 25%, 50%, 75%, and 100%.
 - Retains the locks, water shutoff, and lighting controls from the previous
@@ -36,10 +43,11 @@ not need to be edited.
 
 ## Requirements
 
-Install these two frontend cards from HACS:
+Install these three frontend cards from HACS:
 
 1. **Button Card** (`custom-cards/button-card`)
 2. **Auto Entities** (`thomasloven/lovelace-auto-entities`)
+3. **Card Mod** (`thomasloven/lovelace-card-mod`)
 
 HACS normally registers their dashboard resources automatically. Refresh the
 browser after installing them.

@@ -19,9 +19,6 @@ void initialize() {
 
     uint8_t mac[6] = {};
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
-        // A factory-programmed station MAC is present on production ESP32-S3
-        // devices. This fixed fallback keeps the failure visible instead of
-        // silently manufacturing an identity that could collide.
         memset(mac, 0, sizeof(mac));
     }
 

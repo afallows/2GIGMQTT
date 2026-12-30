@@ -51,6 +51,9 @@ struct Gc2ZoneSnapshot {
     uint8_t input = 0;
     bool stateKnown = false;
     bool open = false;
+    // The panel printed this change as it happened, rather than reporting an
+    // existing state in a poll or a sensor's routine check-in.
+    bool stateLive = false;
     bool bypassKnown = false;
     bool bypassed = false;
     uint8_t bypassUser = 0;
@@ -77,6 +80,13 @@ struct Gc2ZoneSnapshot {
     String name;
     String zoneType;
     String voiceDescriptor;
+    // Name and type came from the panel's own zone table, in this session or
+    // a saved one. Learned values never replace them.
+    bool programmed = false;
+    // A learned value that differs from the current one must be heard twice.
+    String candidateName;
+    String candidateType;
+    bool memoryChanged = false;
 };
 
 class Gc2State {
@@ -89,6 +99,7 @@ class Gc2State {
     struct ZoneTransition {
         uint8_t zone;
         bool open;
+        bool live;
     };
 
     void notePanelLine(bool recognized);
@@ -96,7 +107,9 @@ class Gc2State {
                           uint8_t statusChange, Gc2ZoneKind kind);
     // fromPoll marks the periodic `zones` read. A poll that disagrees with
     // the live-tracked state means a live line was missed; that is counted.
-    void recordZoneState(uint8_t zone, bool open, bool fromPoll = false);
+    // live is false when a sensor merely repeats its state at check-in.
+    void recordZoneState(uint8_t zone, bool open, bool fromPoll = false,
+                         bool live = true);
     void recordZoneBattery(uint8_t zone, bool low);
     void recordZoneTamper(uint8_t zone, bool tampered);
     void recordZoneSupervision(uint8_t zone, bool lost);
@@ -118,7 +131,13 @@ class Gc2State {
     void finishAlarmMemorySnapshot();
     void recordZoneBypass(uint8_t zone, bool bypassed, uint8_t user,
                           const String& bypassType, const String& origin);
+    // Learned from live console output; see programmed above.
     void recordZoneName(uint8_t zone, const String& name);
+    void recordZoneType(uint8_t zone, const String& zoneType, Gc2ZoneKind kind);
+    void restoreZone(uint8_t zone, const String& zoneType, const String& name,
+                     bool programmed, Gc2ZoneKind kind, bool show);
+    void forgetZoneDescriptions();
+    bool takeZoneMemoryChange(uint8_t zone);
     void recordZoneConfiguration(uint8_t zone, const String& zoneType,
                                  const String& voiceDescriptor,
                                  uint32_t rfId, bool enabled, uint8_t input,
@@ -191,6 +210,8 @@ class Gc2State {
     void markAllForRepublish();
 
   private:
+    static bool learnValue(String& current, String& candidate,
+                           const String& heard);
     Gc2ZoneSnapshot zones_[kMaxZones]{};
     String alarmState_ = "unknown";
     String alarmMode_ = "unknown";
@@ -244,7 +265,7 @@ class Gc2State {
 
     uint32_t newRevision();
     void queueEvent(const String& event);
-    void queueZoneTransition(uint8_t zone, bool open);
+    void queueZoneTransition(uint8_t zone, bool open, bool live);
     void recordZoneTrouble(uint8_t zone, bool active, bool tamper,
                            bool supervisionLost, const String& summary);
 };

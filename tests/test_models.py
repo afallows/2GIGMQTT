@@ -18,6 +18,7 @@ SPEC.loader.exec_module(MODELS)
 Gc2Snapshot = MODELS.Gc2Snapshot
 panel_activity_transition = MODELS.panel_activity_transition
 zone_activity_transition = MODELS.zone_activity_transition
+zone_device_class = MODELS.zone_device_class
 
 
 def test_retained_inventory_rebuilds_panel() -> None:
@@ -146,3 +147,48 @@ def test_activity_transitions_use_security_specific_labels() -> None:
     assert zone_activity_transition({"name": "Patio Door"}, "ON", "OFF") == "closed"
     assert zone_activity_transition({"name": "Hall Motion"}, "OFF", "ON") == "detected"
     assert zone_activity_transition({"name": "Smoke Alarm"}, "OFF", "ON") == "smoke"
+
+
+def test_first_change_after_unknown_needs_live_confirmation() -> None:
+    live = {"name": "Patio Door", "state_live": True}
+    polled = {"name": "Patio Door", "state_live": False}
+
+    assert zone_activity_transition(live, "UNKNOWN", "ON") == "opened"
+    assert zone_activity_transition(live, "UNKNOWN", "OFF") == "closed"
+    assert zone_activity_transition(polled, "UNKNOWN", "ON") is None
+    assert zone_activity_transition({"name": "Patio Door"}, "UNKNOWN", "ON") is None
+    assert zone_activity_transition(live, None, "ON") is None
+    assert zone_activity_transition(live, "ON", "UNKNOWN") is None
+
+
+def test_zone_device_class_prefers_sensor_kind_over_location() -> None:
+    for name, zone_type, expected in (
+        ("garage glass break", "Perimeter", "sound"),
+        ("garage temperature low", "No Response", "cold"),
+        ("freezer temperature high", "No Response", "heat"),
+        ("garage overhead door", "Exit/Entry #1", "garage_door"),
+        ("garage motion detector", "Interior w/Delay", "motion"),
+        ("patio door", "Exit/Entry #1", "door"),
+        ("dining room window one", "Perimeter", "window"),
+        ("basement water sensor", "24hr Aux Alarm", "moisture"),
+        ("carbon monoxide detector", "24hr Audible Alarm", "carbon_monoxide"),
+        ("fire detector", "24hr Fire", "smoke"),
+        ("keyfob one", "Not Used", "opening"),
+    ):
+        zone = {"name": name, "zone_type": zone_type}
+        assert zone_device_class(zone) == expected, name
+
+
+def test_polled_bypass_state_is_not_a_user_action() -> None:
+    root = "2gig/gc2/bridge"
+    data = Gc2Snapshot()
+    topic = f"{root}/user/000/state"
+
+    assert not data.apply_message(
+        root, topic, '{"id":0,"last_action":"unbypass_zone_69","origin":"panel"}'
+    )
+    assert 0 not in data.users
+    assert data.apply_message(
+        root, topic, '{"id":0,"last_action":"bypass_zone_2","origin":"bridge_mqtt"}'
+    )
+    assert data.users[0]["last_action"] == "bypass_zone_2"

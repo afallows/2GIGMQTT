@@ -52,17 +52,56 @@ Default pin assignments are in `AppConfig.h`:
 | TX (output)  | GPIO5 (ESP RX)    | Purple         |
 | RX (input)   | GPIO6 (ESP TX)    | Red            |
 
-GPIO5/GPIO6 use UART1, so boot messages cannot reach the panel. The USB
-connector remains on GPIO19/GPIO20. GPIO0 remains the BOOT/factory-reset
-button, and GPIO21 drives the onboard WS2812 RGB status LED.
+On the GC2 the UART is the white 4-pin connector **J4**, on the back of the
+board near TP2 and TP3. The pin order is not documented and wire colours can
+differ, so identify each pin with a meter before connecting it. Connect J4's
+3.3 V to the ESP32's 3V3 pin, not to 5V.
 
-The status LED is solid red when the bridge has not been provisioned. After
-Wi-Fi, bridge-password, and MQTT settings have been saved it stays off, which
-saves power drawn from the panel. The dark LED means settings are provisioned;
-it does not by itself guarantee that Wi-Fi or MQTT is currently connected.
+Powering the ESP32 from J4 loads the panel's own supply, and early firmware
+caused random panel resets that way. If the panel restarts unexpectedly, power
+the ESP32 over USB instead and leave J4's 3.3 V disconnected. Never connect USB
+and J4's 3.3 V at the same time.
 
-The ESP32-S3 pins are **3.3 V only**. Verify the panel header voltage before
-connecting it. Never connect RS-232 or 5 V signaling directly to the board.
+### Listen only
+
+Tick **Listen only** on the setup page to make the bridge purely passive: it
+never transmits to the panel, including after restarts, and does not unlock the
+service console. The panel prints live sensor, arming, and Z-Wave activity
+without being unlocked, so this is enough to follow zones and arming changes.
+For a physical guarantee, also leave J4 RX (GPIO6) disconnected.
+
+A bridge that has not been set up yet is always listen-only. The setting can be
+changed later over Telnet with `/passive on` and `/passive off`, but
+deliberately not over MQTT.
+
+While listening only, arming state is unknown until it changes, and panel
+trouble, tamper, alarm memory, and volume are not reported. Arm, disarm,
+bypass, chime, and volume commands are rejected.
+
+#### Getting zone names in listen-only mode
+
+A listen-only bridge cannot ask the panel for its zone list, so zones start out
+as "Zone 5" with no type. Fill them in one of two ways after setup:
+
+1. **Turn listen-only off briefly (best result).** Over Telnet, enter
+   `/passive off` and wait for "Refreshing read-only zone names", usually within
+   two minutes. Check the list with `/zones`, then enter `/passive on`. This
+   reads the name and type of every zone. The bridge transmits to the panel
+   during this time, so J4 RX (GPIO6) must be connected.
+2. **Do a walk test (never transmits).** With the system disarmed, open and
+   close every door and window and walk past every motion sensor. Leave a few
+   seconds between zones so that each announcement is matched to the right one.
+   The bridge learns a zone's type when it opens, and its name if the panel
+   announces it. Zones without a voice chime get a type but no name.
+
+Do not set off smoke, carbon monoxide, or other 24-hour sensors to name them:
+they can cause an alarm even when the system is disarmed.
+
+Names and types are saved and survive restarts. In full-control mode they are
+always read from the panel, and those values take priority over learned ones. A
+learned value changes only after the new one has been heard twice. Use
+`/zones forget` to clear them, for example after removing zones. Anything still
+unnamed can be renamed in Home Assistant.
 
 ## Arduino IDE setup
 
@@ -143,7 +182,12 @@ The ESP32 handles these local commands and never forwards them verbatim:
 | Command | Action |
 |---|---|
 | `/monitor` | Automatic-control monitor mode. Blocks arbitrary typed panel commands, resumes persistent debug-unlock supervision, and schedules a zone-programming refresh. |
-| `/listen on` | Strictly passive mode. Clears queued input and blocks **all** UART transmissions, including unlock checks and metadata polls. |
+| `/status` | Show firmware, panel access, baud rate, and receive-error and dropped-output counters. |
+| `/zones` | List known zones with their type, name, and whether they came from the panel or were learned. |
+| `/zones forget` | Clear saved zone names and types and start again. |
+| `/passive on` | Save listen-only: never transmit to the panel, including after restarts. |
+| `/passive off` | Save full control and return to monitor mode. |
+| `/listen on` | Strictly passive mode until the next restart. Clears queued input and blocks **all** UART transmissions, including unlock checks and metadata polls. |
 | `/listen off` | Maintenance mode. Allows authenticated typed commands and resumes persistent debug-unlock supervision. |
 | `/unlock` | Immediately schedules the automatic debug-unlock sequence in monitor or maintenance mode. |
 | `/baud auto` | Stop the current UART and immediately restart automatic baud detection. |
@@ -151,7 +195,7 @@ The ESP32 handles these local commands and never forwards them verbatim:
 
 Normal typed panel commands are allowed only in maintenance mode and are paced
 at one command per second. Panel output continues to stream in every mode.
-The bridge starts in Monitor mode. It is safe from arbitrary typed maintenance
+Unless listen-only is saved, the bridge starts in Monitor mode. It is safe from arbitrary typed maintenance
 input, but it is not zero-TX: it maintains debug access, requests zone
 programming, and can issue allow-listed MQTT control commands. Use `/listen on`
 whenever the ESP32 must remain completely passive; MQTT control is rejected
@@ -224,7 +268,8 @@ fields. It also contains normalized `trouble_active`, `tamper`, and
 `supervision_lost` fields. The bridge initializes state from the panel's read-only `zones` query,
 then conditions live RF packets and open/restore messages. A bypassed open
 sensor remains `ON`; the bridge never hides an open contact by reporting it
-closed.
+closed. `state_live` is `true` when the panel printed the change as it happened,
+and `false` when a poll or a sensor's routine check-in supplied the state.
 
 Every zone transition is taken from three independent console lines so a
 single lost line cannot leave a stale state: the sensor-layer RF packet
@@ -432,7 +477,8 @@ Zone device classes are conditioned as follows:
 | Carbon monoxide | `carbon_monoxide` |
 | Gas | `gas` |
 | Water/flood | `moisture` |
-| Glass break | `sound` (when supported by the panel metadata) |
+| Glass break | `sound` |
+| High / low temperature | `heat` / `cold` |
 | Unclassified contact | `opening` |
 
 Home and Away arming, disarming, bypass, and zone-chime changes go to the

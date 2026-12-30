@@ -1,6 +1,7 @@
 #include "PanelBridge.h"
 
 #include "AppConfig.h"
+#include "DeviceIdentity.h"
 
 #include <driver/uart.h>
 #include <esp_idf_version.h>
@@ -92,9 +93,12 @@ bool parseRtcDate(const String& line, uint8_t& month, uint8_t& day,
 }  // namespace
 
 PanelBridge::PanelBridge(CredentialStore& credentials,
-                         Gc2ConsoleParser& parser)
+                         Gc2ConsoleParser& parser, Gc2State& state,
+                         ZoneMemory& zoneMemory)
     : credentials_(credentials),
       parser_(parser),
+      state_(state),
+      zoneMemory_(zoneMemory),
       panel_(Serial1),
       server_(AppConfig::kTelnetPort) {}
 
@@ -105,6 +109,11 @@ void PanelBridge::begin() {
     // because an attached UART TX actively drives the idle-high state.
     panel_.end();
     pinMode(AppConfig::kPanelTxPin, INPUT);
+
+    // An unprovisioned bridge stays listen-only: its owner has not yet
+    // chosen whether it may transmit.
+    setListenOnly(!credentials_.hasTelnetPassword() ||
+                  credentials_.listenOnly());
 
     bootTime_ = millis();
     baudStateStartedAt_ = bootTime_;
@@ -346,6 +355,7 @@ void PanelBridge::rejectCurrentBaudCandidate(const char* reason) {
 void PanelBridge::acceptCurrentBaudCandidate(const String& evidence) {
     currentBaud_ = trialBaud_;
     baudState_ = BaudState::Ready;
+    installUartErrorCounters();
     unlockPhase_ = UnlockPhase::NotStarted;
     nextUnlockActionAt_ = 0;
     nextUnlockSupervisionAt_ =
@@ -423,12 +433,7 @@ void PanelBridge::startPanelUart(uint32_t baud) {
     panel_.setTxBufferSize(AppConfig::kPanelTxBufferSize);
     panel_.begin(baud, SERIAL_8N1, AppConfig::kPanelRxPin,
                  -1);
-    // Count driver-level overflow so lost panel bytes are visible in the
-    // diagnostics instead of silently missing a zone transition. The
-    // callback runs on the UART event task; it only bumps a counter.
-    panel_.onReceiveError([this](hardwareSerial_error_t) {
-        ++uartErrorCount_;
-    });
+    installUartErrorCounters();
 
     currentBaud_ = baud;
     baudState_ = BaudState::Ready;
@@ -456,6 +461,64 @@ void PanelBridge::startPanelUart(uint32_t baud) {
     sendClientStatus(String("UART detected at ") + baud + " baud.");
 }
 
+void PanelBridge::installUartErrorCounters() {
+    // Make lost or damaged panel bytes visible instead of silently missing a
+    // zone transition. The callback runs on the UART event task, so it only
+    // bumps counters.
+    panel_.onReceiveError([this](hardwareSerial_error_t error) {
+        ++uartErrorCount_;
+        if (error == UART_FIFO_OVF_ERROR || error == UART_BUFFER_FULL_ERROR) {
+            ++uartOverflowCount_;
+        } else if (error == UART_FRAME_ERROR || error == UART_PARITY_ERROR ||
+                   error == UART_BREAK_ERROR) {
+            ++uartFrameErrorCount_;
+        }
+    });
+}
+
+void PanelBridge::sendStatusReport() {
+    String report = DeviceIdentity::firmwareString();
+    report += F("\r\n  panel access:   ");
+    report += listenOnly_ ? F("listen only (saved)")
+                          : txMode_ == TxMode::Passive ? F("listen only until restart")
+                                                       : F("transmissions allowed");
+    report += F("\r\n  baud:           ");
+    report += baudState();
+    report += F("\r\n  panel bytes:    ");
+    report += panelByteCount_;
+    report += F("\r\n  non-text bytes: ");
+    report += panelNonTextByteCount_;
+    report += F("\r\n  UART overflows: ");
+    report += uartOverflowCount_.load();
+    report += F("\r\n  framing/break:  ");
+    report += uartFrameErrorCount_.load();
+    report += F("\r\n  Telnet dropped: ");
+    report += telnetDroppedTotal_;
+    report += F("\r\n  uptime seconds: ");
+    report += millis() / 1000;
+    sendClientStatus(report);
+}
+
+void PanelBridge::sendZoneReport() {
+    String report = F("Zones (type, name, source):");
+    for (uint8_t number = 1; number < Gc2State::kMaxZones; ++number) {
+        const Gc2ZoneSnapshot& zone = state_.zone(number);
+        // Unused slots keep a programmed name but are not real zones.
+        if (!zone.discovered && (zone.metadataKnown || zone.name.isEmpty())) {
+            continue;
+        }
+        char prefix[12];
+        snprintf(prefix, sizeof(prefix), "\r\n  %02u  ", number);
+        report += prefix;
+        report += zone.zoneType.isEmpty() ? String(F("unknown type"))
+                                          : zone.zoneType;
+        report += F(", ");
+        report += zone.name.isEmpty() ? String(F("no name yet")) : zone.name;
+        report += zone.programmed ? F(", panel") : F(", learned");
+    }
+    sendClientStatus(report);
+}
+
 void PanelBridge::processPanelInput() {
     uint8_t input[512];
     while (panel_.available() > 0) {
@@ -473,6 +536,11 @@ void PanelBridge::processPanelInput() {
 }
 
 void PanelBridge::processPanelByte(uint8_t value) {
+    ++panelByteCount_;
+    if (value > 0x7E || (value < 0x20 && value != '\r' && value != '\n' &&
+                         value != '\t')) {
+        ++panelNonTextByteCount_;
+    }
     if (value == '\r' || value == '\n') {
         if (!panelLine_.isEmpty()) {
             inspectPanelLine(panelLine_);
@@ -569,6 +637,7 @@ void PanelBridge::inspectPanelLine(const String& line) {
 }
 
 bool PanelBridge::attachPanelTx() {
+    if (listenOnly_) return false;
     if (!panel_.setPins(-1, AppConfig::kPanelTxPin)) {
         Serial.println(F("[uart] Could not attach panel TX pin."));
         releasePanelTx();
@@ -1089,6 +1158,7 @@ void PanelBridge::abortAlarmControl(const String& reason) {
 }
 
 String PanelBridge::debugUnlockState() const {
+    if (listenOnly_) return F("listen_only");
     if (debugLockState_ == 2 && unlockPhase_ == UnlockPhase::Complete) {
         return F("unlocked");
     }
@@ -1120,6 +1190,7 @@ void PanelBridge::processServer() {
         return;
     }
     processTelnetInput();
+    flushClient(false);
 }
 
 void PanelBridge::acceptClient() {
@@ -1138,6 +1209,8 @@ void PanelBridge::acceptClient() {
     clientConnectedAt_ = millis();
     clientBlockedSince_ = 0;
     clientDroppedBytes_ = 0;
+    telnetTxHead_ = 0;
+    telnetTxCount_ = 0;
     clientAuthState_ = ClientAuthState::AwaitingPassword;
     failedPasswordAttempts_ = 0;
     telnetParseState_ = TelnetParseState::Data;
@@ -1147,7 +1220,10 @@ void PanelBridge::acceptClient() {
 }
 
 void PanelBridge::disconnectClient() {
+    flushClient(true);  // Best effort, so a closing message can be seen.
     if (client_) client_.stop();
+    telnetTxHead_ = 0;
+    telnetTxCount_ = 0;
     clientAuthState_ = ClientAuthState::Disconnected;
     clientBlockedSince_ = 0;
     clientDroppedBytes_ = 0;
@@ -1185,30 +1261,58 @@ void PanelBridge::configureClientSocket() {
 
 bool PanelBridge::clientWrite(const uint8_t* data, size_t length) {
     // WiFiClient::write retries a full socket for up to ten seconds per call,
-    // which would stall UART draining behind a slow or vanished client. Send
-    // without blocking instead; whatever does not fit is dropped and counted.
+    // which would stall UART draining behind a slow or vanished client. Queue
+    // instead; flushClient() sends without blocking. Only output that finds
+    // the queue full is dropped, and it is counted.
     if (!client_ || length == 0) return false;
-    const int socket = client_.fd();
-    if (socket < 0) return false;
-
-    const int sent = send(socket, data, length, MSG_DONTWAIT);
-    if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-        disconnectClient();
-        return false;
+    if (telnetTxCount_ == 0) telnetTxQueuedAt_ = millis();
+    const size_t accepted = min(length, sizeof(telnetTx_) - telnetTxCount_);
+    for (size_t index = 0; index < accepted; ++index) {
+        telnetTx_[(telnetTxHead_ + telnetTxCount_) % sizeof(telnetTx_)] =
+            data[index];
+        ++telnetTxCount_;
     }
-    const size_t accepted = sent > 0 ? static_cast<size_t>(sent) : 0;
-    if (accepted == length) {
-        if (clientBlockedSince_ != 0) {
-            clientBlockedSince_ = 0;
-            Serial.print(F("[telnet] Client recovered; "));
-            Serial.print(clientDroppedBytes_);
-            Serial.println(F(" bytes were dropped while it was not reading."));
-        }
-        return true;
-    }
-    if (clientBlockedSince_ == 0) clientBlockedSince_ = millis();
     clientDroppedBytes_ += length - accepted;
-    return false;
+    telnetDroppedTotal_ += length - accepted;
+    return accepted == length;
+}
+
+void PanelBridge::flushClient(bool force) {
+    if (!client_ || telnetTxCount_ == 0) return;
+    if (!force && telnetTxCount_ < AppConfig::kTelnetTxBatchSize &&
+        millis() - telnetTxQueuedAt_ < AppConfig::kTelnetTxMaxDelayMs) {
+        return;
+    }
+    const int socket = client_.fd();
+    if (socket < 0) return;
+
+    while (telnetTxCount_ > 0) {
+        const size_t contiguous =
+            min(telnetTxCount_, sizeof(telnetTx_) - telnetTxHead_);
+        const int sent = send(socket, telnetTx_ + telnetTxHead_, contiguous,
+                              MSG_DONTWAIT);
+        if (sent <= 0) {
+            if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                telnetTxCount_ = 0;
+                disconnectClient();
+                return;
+            }
+            // Normal while earlier packets await acknowledgement; retried on
+            // the next loop pass.
+            if (clientBlockedSince_ == 0) clientBlockedSince_ = millis();
+            return;
+        }
+        telnetTxHead_ = (telnetTxHead_ + sent) % sizeof(telnetTx_);
+        telnetTxCount_ -= sent;
+        clientBlockedSince_ = 0;
+        telnetTxQueuedAt_ = millis();
+    }
+    if (clientDroppedBytes_ != 0) {
+        Serial.print(F("[telnet] Client recovered; "));
+        Serial.print(clientDroppedBytes_);
+        Serial.println(F(" bytes were dropped while it was not reading."));
+        clientDroppedBytes_ = 0;
+    }
 }
 
 bool PanelBridge::clientPrint(const String& text) {
@@ -1326,7 +1430,9 @@ void PanelBridge::finishTelnetLine() {
                                  : "Waiting for delayed UART baud detection.");
             sendClientStatus(
                 txMode_ == TxMode::Passive
-                    ? "Passive mode is active; all UART transmissions are blocked."
+                    ? (listenOnly_
+                           ? "Listen-only is the saved setting; nothing is transmitted to the panel."
+                           : "Passive mode is active; all UART transmissions are blocked.")
                     : txMode_ == TxMode::Monitor
                           ? "Monitor mode is active; debug access is supervised."
                           : "Maintenance transmission is enabled.");
@@ -1354,7 +1460,9 @@ void PanelBridge::finishTelnetLine() {
 
     if (txMode_ != TxMode::Maintenance) {
         sendClientStatus(
-            "Command blocked; use /listen off to enter maintenance mode.");
+            listenOnly_
+                ? "Command blocked: listen-only is the saved setting."
+                : "Command blocked; use /listen off to enter maintenance mode.");
     } else if (commandQueue_.size() >=
                AppConfig::kMaxQueuedConsoleCommands) {
         sendClientStatus("Command queue full; line discarded.");
@@ -1370,25 +1478,59 @@ bool PanelBridge::processLocalCommand(const String& command) {
     normalized.toLowerCase();
 
     if (normalized == "/listen on" || normalized == "/mode passive") {
-        txMode_ = TxMode::Passive;
-        commandQueue_.clear();
-        abortAlarmControl("strict passive mode enabled");
-        releasePanelTx();
+        enterPassiveMode("strict passive mode enabled");
         sendClientStatus(
-            "Listen-only mode enabled; all UART transmissions are blocked.");
+            listenOnly_
+                ? "Listen-only is the saved setting; all UART transmissions are blocked."
+                : "Listen-only mode enabled until restart; all UART transmissions are blocked. Use /passive on to keep it.");
+        return true;
+    }
+
+    if (normalized == "/status") {
+        sendStatusReport();
+        return true;
+    }
+
+    if (normalized == "/zones") {
+        sendZoneReport();
+        return true;
+    }
+
+    if (normalized == "/zones forget") {
+        zoneMemory_.forget();
+        nextZoneMetadataPollAt_ = millis();
+        sendClientStatus(
+            "Saved zone names and types cleared. They will be learned or read again.");
+        return true;
+    }
+
+    if (normalized == "/passive on" || normalized == "/passive off") {
+        const bool enable = normalized == "/passive on";
+        if (!credentials_.setListenOnly(enable)) {
+            // Fail safe: honor a request to stop transmitting even when it
+            // could not be saved, and never start transmitting on an error.
+            if (enable) setListenOnly(true);
+            sendClientStatus("Could not save the listen-only setting.");
+            return true;
+        }
+        setListenOnly(enable);
+        sendClientStatus(
+            enable ? "Listen-only saved. This bridge will never transmit to the panel, including after restarts."
+                   : "Listen-only turned off. Monitor mode, debug unlock, polling, and controls are active.");
+        return true;
+    }
+
+    if (listenOnly_ &&
+        (normalized == "/monitor" || normalized == "/mode monitor" ||
+         normalized == "/listen off" || normalized == "/mode maintenance" ||
+         normalized == "/unlock")) {
+        sendClientStatus(
+            "Blocked: listen-only is the saved setting. Use /passive off to allow transmissions.");
         return true;
     }
 
     if (normalized == "/monitor" || normalized == "/mode monitor") {
-        txMode_ = TxMode::Monitor;
-        commandQueue_.clear();
-        nextZoneMetadataPollAt_ = millis();
-        nextZoneStatePollAt_ = millis();
-        nextZoneTroublePollAt_ = millis();
-        nextSounderStatusPollAt_ = millis();
-        nextPanelStatusPollAt_ = millis();
-        nextAlarmMemoryPollAt_ = millis();
-        nextUnlockSupervisionAt_ = millis();
+        enterMonitorMode();
         sendClientStatus(
             "Monitor mode enabled; persistent unlock supervision and read-only polling are active.");
         return true;
@@ -1441,6 +1583,39 @@ bool PanelBridge::processLocalCommand(const String& command) {
     }
 
     return false;
+}
+
+void PanelBridge::setListenOnly(bool enabled) {
+    listenOnly_ = enabled;
+    if (enabled) {
+        enterPassiveMode("listen-only is enabled");
+    } else {
+        enterMonitorMode();
+    }
+    Serial.println(enabled
+                       ? F("[panel] Listen-only: nothing will be transmitted to the panel.")
+                       : F("[panel] Transmissions to the panel are allowed."));
+}
+
+void PanelBridge::enterPassiveMode(const char* reason) {
+    txMode_ = TxMode::Passive;
+    commandQueue_.clear();
+    abortAlarmControl(reason);
+    unlockPhase_ = UnlockPhase::NotStarted;
+    debugLockState_ = -1;
+    releasePanelTx();
+}
+
+void PanelBridge::enterMonitorMode() {
+    txMode_ = TxMode::Monitor;
+    commandQueue_.clear();
+    nextZoneMetadataPollAt_ = millis();
+    nextZoneStatePollAt_ = millis();
+    nextZoneTroublePollAt_ = millis();
+    nextSounderStatusPollAt_ = millis();
+    nextPanelStatusPollAt_ = millis();
+    nextAlarmMemoryPollAt_ = millis();
+    nextUnlockSupervisionAt_ = millis();
 }
 
 void PanelBridge::scheduleAutomaticUnlock() {

@@ -3,22 +3,30 @@
 #include <Arduino.h>
 #include <WiFi.h>
 
+#include <atomic>
 #include <deque>
 
+#include "AppConfig.h"
 #include "CredentialStore.h"
 #include "Gc2ConsoleParser.h"
+#include "ZoneMemory.h"
 
 class PanelBridge {
   public:
     enum class AlarmCommand { ArmHome, ArmAway, Disarm };
 
-    PanelBridge(CredentialStore& credentials, Gc2ConsoleParser& parser);
+    PanelBridge(CredentialStore& credentials, Gc2ConsoleParser& parser,
+                Gc2State& state, ZoneMemory& zoneMemory);
 
     void begin();
     void loop();
     void setNetworkReady(bool ready);
     void stopNetwork();
     void requestAutoBaud();
+    // Apply the saved listen-only choice. Until this is called for a
+    // provisioned bridge, nothing is ever transmitted to the panel.
+    void setListenOnly(bool enabled);
+    bool listenOnly() const { return listenOnly_; }
     bool setBaudOverride(uint32_t baud);
     String baudState() const;
     bool requestAlarmCommand(AlarmCommand command);
@@ -64,6 +72,8 @@ class PanelBridge {
 
     CredentialStore& credentials_;
     Gc2ConsoleParser& parser_;
+    Gc2State& state_;
+    ZoneMemory& zoneMemory_;
     HardwareSerial& panel_;
     WiFiServer server_;
     WiFiClient client_;
@@ -107,7 +117,10 @@ class PanelBridge {
     bool suppressByteAfterCr_ = false;
     // Monitor mode permits supervised unlock, allow-listed MQTT control, and
     // zone polling. Every command attaches TX only for its transmitted bytes.
-    TxMode txMode_ = TxMode::Monitor;
+    TxMode txMode_ = TxMode::Passive;
+    // Hard interlock checked where the TX pin is attached, independent of
+    // txMode_. True until setup has been completed with controls allowed.
+    bool listenOnly_ = true;
     uint32_t nextZoneMetadataPollAt_ = 0;
     uint32_t nextZoneStatePollAt_ = 0;
     uint32_t nextZoneTroublePollAt_ = 0;
@@ -131,7 +144,17 @@ class PanelBridge {
     uint32_t clientConnectedAt_ = 0;
     uint32_t clientBlockedSince_ = 0;
     uint32_t clientDroppedBytes_ = 0;
-    volatile uint32_t uartErrorCount_ = 0;
+    uint8_t telnetTx_[AppConfig::kTelnetTxBufferSize];
+    size_t telnetTxHead_ = 0;  // Next byte to send.
+    size_t telnetTxCount_ = 0;
+    uint32_t telnetTxQueuedAt_ = 0;
+    // Written by the UART event task, read by the main loop.
+    std::atomic<uint32_t> uartErrorCount_{0};
+    std::atomic<uint32_t> uartOverflowCount_{0};
+    std::atomic<uint32_t> uartFrameErrorCount_{0};
+    uint32_t panelByteCount_ = 0;
+    uint32_t panelNonTextByteCount_ = 0;
+    uint32_t telnetDroppedTotal_ = 0;
 
     void processBaudDetection();
     static bool validBaud(uint32_t baud);
@@ -145,6 +168,9 @@ class PanelBridge {
     void restartBaudDetection();
     void startPanelUart(uint32_t baud);
 
+    void installUartErrorCounters();
+    void sendStatusReport();
+    void sendZoneReport();
     void processPanelInput();
     void processPanelByte(uint8_t value);
     void inspectPanelLine(const String& line);
@@ -175,8 +201,11 @@ class PanelBridge {
     void processManualCommandQueue();
     bool processLocalCommand(const String& command);
     void scheduleAutomaticUnlock();
+    void enterPassiveMode(const char* reason);
+    void enterMonitorMode();
     void configureClientSocket();
     bool clientWrite(const uint8_t* data, size_t length);
+    void flushClient(bool force);
     bool clientPrint(const String& text);
     void writePanelDataToClient(const uint8_t* data, size_t length);
     void sendClientStatus(const String& message);

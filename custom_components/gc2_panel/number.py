@@ -38,6 +38,10 @@ class Gc2SounderVolume(Gc2Entity, NumberEntity):
         )
 
     @property
+    def available(self) -> bool:
+        return super().available and self._supports("sounder_volume_control")
+
+    @property
     def native_value(self) -> float | None:
         """Return the volume confirmed by the panel console."""
         return self.coordinator.data.sounder_volume

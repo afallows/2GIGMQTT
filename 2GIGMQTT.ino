@@ -25,7 +25,8 @@ CredentialStore credentialStore;
 ProvisioningPortal provisioningPortal;
 Gc2State gc2State;
 Gc2ConsoleParser consoleParser(gc2State);
-PanelBridge panelBridge(credentialStore, consoleParser);
+ZoneMemory zoneMemory(gc2State);
+PanelBridge panelBridge(credentialStore, consoleParser, gc2State, zoneMemory);
 MqttService mqttService(credentialStore, gc2State, panelBridge);
 OtaService otaService(credentialStore);
 StatusLed statusLed;
@@ -101,6 +102,10 @@ void processNetwork() {
             provisioningPortal.loop();
             ProvisionedSettings settings;
             if (provisioningPortal.takeConnectedSettings(settings)) {
+                // Saved first: a password marks the bridge as provisioned,
+                // and it must not restart without this choice.
+                const bool listenOnlySaved =
+                    credentialStore.setListenOnly(settings.listenOnly);
                 const bool passwordSaved =
                     credentialStore.setTelnetPassword(settings.telnetPassword);
                 const bool mqttSaved =
@@ -108,7 +113,8 @@ void processNetwork() {
                 settings.wifiPassword = String();
                 settings.telnetPassword = String();
                 settings.mqtt.password = String();
-                if (passwordSaved && mqttSaved) {
+                if (passwordSaved && mqttSaved && listenOnlySaved) {
+                    panelBridge.setListenOnly(settings.listenOnly);
                     statusLed.setProvisioned(true);
                     mqttService.reloadSettings();
                     announceNetworkReady();
@@ -169,6 +175,7 @@ void processFactoryResetButton() {
     otaService.stopNetwork();
     MDNS.end();
     credentialStore.clear();
+    ZoneMemory::erase();
     statusLed.setProvisioned(false);
     WiFi.disconnect(true, true);
     delay(300);
@@ -180,7 +187,15 @@ void setup() {
     // 80 MHz is the lowest clock Wi-Fi supports and is ample for the bridge;
     // it lowers the current drawn from the panel's console header.
     setCpuFrequencyMhz(AppConfig::kCpuFrequencyMhz);
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+    // Hold the startup lines until a USB host opens the port. The default of
+    // 256 bytes loses the firmware version and device identity.
+    Serial.setTxBufferSize(2048);
+#endif
     Serial.begin(115200);
+#if !ARDUINO_USB_CDC_ON_BOOT
+#warning "USB CDC On Boot is disabled: the bridge log will not appear on USB."
+#endif
 #if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
     // The USB CDC console blocks each write for up to 100 ms when a host is
     // attached but not reading. That stall is long enough to overflow the
@@ -202,6 +217,7 @@ void setup() {
 
     pinMode(AppConfig::kFactoryResetPin, INPUT_PULLUP);
     panelBridge.begin();
+    zoneMemory.begin(panelBridge.listenOnly());
     mqttService.begin();
     otaService.begin();
 
@@ -220,6 +236,7 @@ void loop() {
     processNetwork();
     otaService.loop();
     panelBridge.loop();
+    zoneMemory.loop();
     mqttService.loop();
     delay(1);
 }

@@ -11,6 +11,7 @@ struct ProvisionedSettings {
     String wifiPassword;
     String telnetPassword;
     MqttSettings mqtt;
+    bool listenOnly = false;
 };
 
 class ProvisioningPortal {

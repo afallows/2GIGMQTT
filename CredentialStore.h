@@ -21,6 +21,10 @@ class CredentialStore {
     bool ensureOtaPasswordHashForVerifiedPassword(const String& password);
     bool loadMqttSettings(MqttSettings& settings) const;
     bool setMqttSettings(const MqttSettings& settings);
+    // Listen only: the bridge must never transmit to the panel. Defaults to
+    // false so existing installations keep their controls.
+    bool listenOnly() const;
+    bool setListenOnly(bool enabled);
     void clear();
 
   private:

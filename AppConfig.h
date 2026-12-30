@@ -9,7 +9,7 @@ namespace AppConfig {
 // kFirmwareVersion with every upload: besides naming the build, changing this
 // header forces the build timestamp in DeviceIdentity.cpp to be recompiled.
 constexpr char kFirmwareName[] = "GC2_BRIDGE";
-constexpr char kFirmwareVersion[] = "0.9.3";
+constexpr char kFirmwareVersion[] = "0.10.2";
 
 // Waveshare ESP32-S3-Zero. UART1 is routed away from UART0's boot-log pins so
 // startup output cannot be interpreted as a command by the panel.
@@ -24,6 +24,11 @@ constexpr uint16_t kOtaPort = 3232;
 // dropped and counted, and a client that accepts nothing for this long, or
 // never authenticates, is disconnected. Keepalive detects vanished peers.
 constexpr uint32_t kTelnetStalledClientMs = 30000;
+// Output is buffered and sent in batches: the network stack allows only a few
+// packets in flight, so many tiny writes would be refused and lost.
+constexpr size_t kTelnetTxBufferSize = 8192;
+constexpr size_t kTelnetTxBatchSize = 512;
+constexpr uint32_t kTelnetTxMaxDelayMs = 20;
 constexpr uint32_t kTelnetAuthTimeoutMs = 60000;
 constexpr int kTelnetKeepAliveIdleSeconds = 30;
 constexpr int kTelnetKeepAliveIntervalSeconds = 10;
@@ -47,6 +52,9 @@ constexpr uint32_t kDebugUnlockCheckIntervalMs = 5UL * 60UL * 1000UL;
 constexpr uint32_t kDebugUnlockRetryIntervalMs = 30000;
 constexpr uint32_t kZoneMetadataInitialDelayMs = 5000;
 constexpr uint32_t kZoneMetadataRefreshMs = 6UL * 60UL * 60UL * 1000UL;
+constexpr uint32_t kZoneSaveSpacingMs = 100;
+constexpr uint32_t kZoneSaveCheckMs = 5000;
+constexpr uint32_t kZoneNameWindowMs = 1000;
 constexpr uint32_t kZoneStateInitialDelayMs = 8000;
 constexpr uint32_t kZoneStateRefreshMs = 30000;
 constexpr uint32_t kZoneTroubleInitialDelayMs = 10000;

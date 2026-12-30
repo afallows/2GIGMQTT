@@ -363,17 +363,82 @@ void Gc2State::recordZoneBypass(uint8_t number, bool bypassed, uint8_t user,
     queueEvent(event);
 }
 
+bool Gc2State::learnValue(String& current, String& candidate,
+                          const String& heard) {
+    if (heard.isEmpty()) return false;
+    if (current == heard) {
+        candidate = String();
+        return false;
+    }
+    if (!current.isEmpty() && candidate != heard) {
+        candidate = heard;
+        return false;
+    }
+    current = heard;
+    candidate = String();
+    return true;
+}
+
 void Gc2State::recordZoneName(uint8_t number, const String& name) {
-    if (number == 0 || number >= kMaxZones || name.isEmpty()) return;
+    if (number == 0 || number >= kMaxZones) return;
     Gc2ZoneSnapshot& target = zones_[number];
-    // Chime playback text is only a fallback. Once zone_info has supplied a
-    // decoded programmed name, a live phrase must never replace it.
-    if (target.metadataKnown && !target.name.isEmpty()) return;
-    if (target.name == name) return;
+    // Chime playback text is only a fallback. Once the panel's zone table has
+    // supplied a decoded programmed name, a live phrase must never replace it.
+    if (target.programmed && !target.name.isEmpty()) return;
+    if (!learnValue(target.name, target.candidateName, name)) return;
     target.discovered = true;
-    target.name = name;
+    target.memoryChanged = true;
     target.revision = newRevision();
     target.metadataRevision = newRevision();
+}
+
+void Gc2State::recordZoneType(uint8_t number, const String& zoneType,
+                              Gc2ZoneKind kind) {
+    if (number == 0 || number >= kMaxZones) return;
+    Gc2ZoneSnapshot& target = zones_[number];
+    if (target.programmed) return;
+    if (!learnValue(target.zoneType, target.candidateType, zoneType)) return;
+    target.discovered = true;
+    if (kind != Gc2ZoneKind::Unknown) target.kind = kind;
+    target.memoryChanged = true;
+    target.revision = newRevision();
+    target.metadataRevision = newRevision();
+}
+
+void Gc2State::restoreZone(uint8_t number, const String& zoneType,
+                           const String& name, bool programmed,
+                           Gc2ZoneKind kind, bool show) {
+    if (number == 0 || number >= kMaxZones) return;
+    Gc2ZoneSnapshot& target = zones_[number];
+    target.zoneType = zoneType;
+    target.name = name;
+    target.programmed = programmed;
+    target.kind = kind;
+    if (!show) return;
+    target.discovered = true;
+    target.revision = newRevision();
+}
+
+void Gc2State::forgetZoneDescriptions() {
+    for (uint8_t number = 1; number < kMaxZones; ++number) {
+        Gc2ZoneSnapshot& target = zones_[number];
+        target.name = String();
+        target.zoneType = String();
+        target.candidateName = String();
+        target.candidateType = String();
+        target.voiceDescriptor = String();
+        target.programmed = false;
+        target.metadataKnown = false;
+        target.memoryChanged = false;
+        if (target.discovered) target.revision = newRevision();
+    }
+}
+
+bool Gc2State::takeZoneMemoryChange(uint8_t number) {
+    if (number == 0 || number >= kMaxZones) return false;
+    const bool changed = zones_[number].memoryChanged;
+    zones_[number].memoryChanged = false;
+    return changed;
 }
 
 void Gc2State::recordZoneConfiguration(
@@ -402,7 +467,11 @@ void Gc2State::recordZoneConfiguration(
     if (!decodedName.isEmpty()) target.name = decodedName;
     if (kind != Gc2ZoneKind::Unknown) target.kind = kind;
     if (chimeKnown) target.chimeMode = static_cast<int8_t>(chimeMode);
+    target.programmed = true;
+    target.candidateName = String();
+    target.candidateType = String();
     if (changed) {
+        target.memoryChanged = true;
         target.revision = newRevision();
         target.metadataRevision = newRevision();
     }

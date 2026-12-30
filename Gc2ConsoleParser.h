@@ -13,11 +13,18 @@ class Gc2ConsoleParser {
     void beginTroubleSnapshot();
     void beginAlarmMemorySnapshot();
     void finishTimedSnapshots();
+    static Gc2ZoneKind classifyZone(const String& zoneType,
+                                    const String& decodedName);
 
   private:
     Gc2State& state_;
     uint8_t recentZone_ = 0;
     uint32_t recentZoneAt_ = 0;
+    // Zone whose "OPENED" line was printed last; the panel then speaks its
+    // name. Zero when none, or when two opened too close together to tell.
+    uint8_t namedZone_ = 0;
+    uint32_t openedAt_ = 0;
+    uint8_t openedZone_ = 0;
     String pendingAlarmMode_ = "unknown";
     String pendingAlarmOrigin_ = "unknown";
     int pendingAlarmUser_ = -1;
@@ -48,6 +55,5 @@ class Gc2ConsoleParser {
     bool parseBuildInfo(const String& line);
     bool parseChimeName(const String& line);
     bool parseZoneInfo(const String& line);
-    static Gc2ZoneKind classifyZone(const String& zoneType,
-                                    const String& decodedName);
+    void learnZoneType(const String& line);
 };

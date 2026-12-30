@@ -93,9 +93,12 @@ bool parseRtcDate(const String& line, uint8_t& month, uint8_t& day,
 }  // namespace
 
 PanelBridge::PanelBridge(CredentialStore& credentials,
-                         Gc2ConsoleParser& parser)
+                         Gc2ConsoleParser& parser, Gc2State& state,
+                         ZoneMemory& zoneMemory)
     : credentials_(credentials),
       parser_(parser),
+      state_(state),
+      zoneMemory_(zoneMemory),
       panel_(Serial1),
       server_(AppConfig::kTelnetPort) {}
 
@@ -493,6 +496,26 @@ void PanelBridge::sendStatusReport() {
     report += telnetDroppedTotal_;
     report += F("\r\n  uptime seconds: ");
     report += millis() / 1000;
+    sendClientStatus(report);
+}
+
+void PanelBridge::sendZoneReport() {
+    String report = F("Zones (type, name, source):");
+    for (uint8_t number = 1; number < Gc2State::kMaxZones; ++number) {
+        const Gc2ZoneSnapshot& zone = state_.zone(number);
+        // Unused slots keep a programmed name but are not real zones.
+        if (!zone.discovered && (zone.metadataKnown || zone.name.isEmpty())) {
+            continue;
+        }
+        char prefix[12];
+        snprintf(prefix, sizeof(prefix), "\r\n  %02u  ", number);
+        report += prefix;
+        report += zone.zoneType.isEmpty() ? String(F("unknown type"))
+                                          : zone.zoneType;
+        report += F(", ");
+        report += zone.name.isEmpty() ? String(F("no name yet")) : zone.name;
+        report += zone.programmed ? F(", panel") : F(", learned");
+    }
     sendClientStatus(report);
 }
 
@@ -1465,6 +1488,19 @@ bool PanelBridge::processLocalCommand(const String& command) {
 
     if (normalized == "/status") {
         sendStatusReport();
+        return true;
+    }
+
+    if (normalized == "/zones") {
+        sendZoneReport();
+        return true;
+    }
+
+    if (normalized == "/zones forget") {
+        zoneMemory_.forget();
+        nextZoneMetadataPollAt_ = millis();
+        sendClientStatus(
+            "Saved zone names and types cleared. They will be learned or read again.");
         return true;
     }
 

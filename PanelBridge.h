@@ -9,12 +9,14 @@
 #include "AppConfig.h"
 #include "CredentialStore.h"
 #include "Gc2ConsoleParser.h"
+#include "ZoneMemory.h"
 
 class PanelBridge {
   public:
     enum class AlarmCommand { ArmHome, ArmAway, Disarm };
 
-    PanelBridge(CredentialStore& credentials, Gc2ConsoleParser& parser);
+    PanelBridge(CredentialStore& credentials, Gc2ConsoleParser& parser,
+                Gc2State& state, ZoneMemory& zoneMemory);
 
     void begin();
     void loop();
@@ -70,6 +72,8 @@ class PanelBridge {
 
     CredentialStore& credentials_;
     Gc2ConsoleParser& parser_;
+    Gc2State& state_;
+    ZoneMemory& zoneMemory_;
     HardwareSerial& panel_;
     WiFiServer server_;
     WiFiClient client_;
@@ -166,6 +170,7 @@ class PanelBridge {
 
     void installUartErrorCounters();
     void sendStatusReport();
+    void sendZoneReport();
     void processPanelInput();
     void processPanelByte(uint8_t value);
     void inspectPanelLine(const String& line);

@@ -77,6 +77,13 @@ struct Gc2ZoneSnapshot {
     String name;
     String zoneType;
     String voiceDescriptor;
+    // Name and type came from the panel's own zone table, in this session or
+    // a saved one. Learned values never replace them.
+    bool programmed = false;
+    // A learned value that differs from the current one must be heard twice.
+    String candidateName;
+    String candidateType;
+    bool memoryChanged = false;
 };
 
 class Gc2State {
@@ -118,7 +125,13 @@ class Gc2State {
     void finishAlarmMemorySnapshot();
     void recordZoneBypass(uint8_t zone, bool bypassed, uint8_t user,
                           const String& bypassType, const String& origin);
+    // Learned from live console output; see programmed above.
     void recordZoneName(uint8_t zone, const String& name);
+    void recordZoneType(uint8_t zone, const String& zoneType, Gc2ZoneKind kind);
+    void restoreZone(uint8_t zone, const String& zoneType, const String& name,
+                     bool programmed, Gc2ZoneKind kind, bool show);
+    void forgetZoneDescriptions();
+    bool takeZoneMemoryChange(uint8_t zone);
     void recordZoneConfiguration(uint8_t zone, const String& zoneType,
                                  const String& voiceDescriptor,
                                  uint32_t rfId, bool enabled, uint8_t input,
@@ -191,6 +204,8 @@ class Gc2State {
     void markAllForRepublish();
 
   private:
+    static bool learnValue(String& current, String& candidate,
+                           const String& heard);
     Gc2ZoneSnapshot zones_[kMaxZones]{};
     String alarmState_ = "unknown";
     String alarmMode_ = "unknown";

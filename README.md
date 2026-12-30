@@ -79,22 +79,34 @@ A bridge that has not been set up yet is always listen-only. The setting can be
 changed later over Telnet with `/passive on` and `/passive off`, but
 deliberately not over MQTT.
 
-While listening only, zones appear as they report and without their programmed
-names or types; arming state is unknown until it changes; and panel trouble,
-tamper, alarm memory, and volume are not reported. Arm, disarm, bypass, chime,
-and volume commands are rejected.
+While listening only, arming state is unknown until it changes, and panel
+trouble, tamper, alarm memory, and volume are not reported. Arm, disarm,
+bypass, chime, and volume commands are rejected.
 
-GPIO5/GPIO6 use UART1, so boot messages cannot reach the panel. The USB
-connector remains on GPIO19/GPIO20. GPIO0 remains the BOOT/factory-reset
-button, and GPIO21 drives the onboard WS2812 RGB status LED.
+#### Getting zone names in listen-only mode
 
-The status LED is solid red when the bridge has not been provisioned. After
-Wi-Fi, bridge-password, and MQTT settings have been saved it stays off, which
-saves power drawn from the panel. The dark LED means settings are provisioned;
-it does not by itself guarantee that Wi-Fi or MQTT is currently connected.
+A listen-only bridge cannot ask the panel for its zone list, so zones start out
+as "Zone 5" with no type. Fill them in one of two ways after setup:
 
-The ESP32-S3 pins are **3.3 V only**. Verify the panel header voltage before
-connecting it. Never connect RS-232 or 5 V signaling directly to the board.
+1. **Turn listen-only off briefly (best result).** Over Telnet, enter
+   `/passive off` and wait for "Refreshing read-only zone names", usually within
+   two minutes. Check the list with `/zones`, then enter `/passive on`. This
+   reads the name and type of every zone. The bridge transmits to the panel
+   during this time, so J4 RX (GPIO6) must be connected.
+2. **Do a walk test (never transmits).** With the system disarmed, open and
+   close every door and window and walk past every motion sensor. Leave a few
+   seconds between zones so that each announcement is matched to the right one.
+   The bridge learns a zone's type when it opens, and its name if the panel
+   announces it. Zones without a voice chime get a type but no name.
+
+Do not set off smoke, carbon monoxide, or other 24-hour sensors to name them:
+they can cause an alarm even when the system is disarmed.
+
+Names and types are saved and survive restarts. In full-control mode they are
+always read from the panel, and those values take priority over learned ones. A
+learned value changes only after the new one has been heard twice. Use
+`/zones forget` to clear them, for example after removing zones. Anything still
+unnamed can be renamed in Home Assistant.
 
 ## Arduino IDE setup
 
@@ -176,6 +188,8 @@ The ESP32 handles these local commands and never forwards them verbatim:
 |---|---|
 | `/monitor` | Automatic-control monitor mode. Blocks arbitrary typed panel commands, resumes persistent debug-unlock supervision, and schedules a zone-programming refresh. |
 | `/status` | Show firmware, panel access, baud rate, and receive-error and dropped-output counters. |
+| `/zones` | List known zones with their type, name, and whether they came from the panel or were learned. |
+| `/zones forget` | Clear saved zone names and types and start again. |
 | `/passive on` | Save listen-only: never transmit to the panel, including after restarts. |
 | `/passive off` | Save full control and return to monitor mode. |
 | `/listen on` | Strictly passive mode until the next restart. Clears queued input and blocks **all** UART transmissions, including unlock checks and metadata polls. |

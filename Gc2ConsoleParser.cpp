@@ -3,6 +3,7 @@
 #include <ctype.h>
 #include <stdio.h>
 
+#include "AppConfig.h"
 #include "ZoneVocabulary.h"
 
 namespace {
@@ -175,6 +176,14 @@ bool Gc2ConsoleParser::parseZoneState(const String& line) {
     //   sensors_handle_345MHz_pir:     Zone 9 OPENED / CLOSED
     //   sensors_handle_345MHz_sensor:  Zone 2 TAMPERED / TAMPER RESTORE
     //   alarm_handle_zone_tamper_or_lo: Zone 2 TAMPER DETECTED / restored
+    if (strcmp(state, "OPENED") == 0 && line.indexOf("345MHz") >= 0) {
+        const bool overlapping =
+            openedZone_ != 0 && openedZone_ != zone &&
+            millis() - openedAt_ < AppConfig::kZoneNameWindowMs;
+        openedZone_ = static_cast<uint8_t>(zone);
+        openedAt_ = millis();
+        namedZone_ = overlapping ? 0 : openedZone_;
+    }
     if (strcmp(state, "TAMPERED") == 0) {
         state_.recordZoneTamper(static_cast<uint8_t>(zone), true);
         return true;
@@ -622,9 +631,13 @@ bool Gc2ConsoleParser::parseBuildInfo(const String& line) {
 }
 
 bool Gc2ConsoleParser::parseChimeName(const String& line) {
-    if (recentZone_ == 0 || millis() - recentZoneAt_ > 3000) return false;
     const int chime = line.indexOf("Chime:");
     if (chime < 0) return false;
+    // One announcement names one opening, whichever way this line is handled.
+    const uint8_t zone =
+        millis() - openedAt_ < AppConfig::kZoneNameWindowMs ? namedZone_ : 0;
+    namedZone_ = 0;
+    openedZone_ = 0;
     const int volume = line.indexOf("vol", chime);
     if (volume < 0) return false;
     int nameStart = volume + 3;
@@ -676,9 +689,52 @@ bool Gc2ConsoleParser::parseChimeName(const String& line) {
     name.replace('-', ' ');
     name.replace('_', ' ');
     name = collapseSpaces(name);
-    if (name.isEmpty()) return false;
-    state_.recordZoneName(recentZone_, name);
+    lowercase = name;
+    lowercase.toLowerCase();
+    // "chime-off" and "voice-announcement-on" confirm a setting, not a zone.
+    if (zone == 0 || name.isEmpty() || lowercase.startsWith("chime ") ||
+        lowercase.startsWith("voice announcement")) {
+        return false;
+    }
+    state_.recordZoneName(zone, name);
     return true;
+}
+
+void Gc2ConsoleParser::learnZoneType(const String& line) {
+    unsigned int zone = 0;
+    unsigned int type = 0;
+    int marker = line.indexOf("GetSensorGroup: i=");
+    if (marker >= 0) {
+        if (sscanf(line.c_str() + marker,
+                   "GetSensorGroup: i=%u alarm_type=%u", &zone, &type) != 2) {
+            return;
+        }
+    } else {
+        marker = line.indexOf("Zone ");
+        unsigned int reason = 0;
+        if (marker < 0 ||
+            sscanf(line.c_str() + marker,
+                   "Zone %u open reason %u alarm type %u", &zone, &reason,
+                   &type) != 3) {
+            return;
+        }
+    }
+    if (zone == 0 || zone >= Gc2State::kMaxZones) return;
+    // Only numbers confirmed against a panel's own zone table.
+    const char* name = nullptr;
+    switch (type) {
+        case 1: name = "Exit/Entry #1"; break;
+        case 3: name = "Perimeter"; break;
+        case 4: name = "Interior Follower"; break;
+        case 7: name = "24hr Audible Alarm"; break;
+        case 8: name = "24hr Aux Alarm"; break;
+        case 9: name = "24hr Fire"; break;
+        case 10: name = "Interior w/Delay"; break;
+        case 13: name = "No Response"; break;
+        default: return;
+    }
+    state_.recordZoneType(static_cast<uint8_t>(zone), name,
+                          classifyZone(name, state_.zone(zone).name));
 }
 
 Gc2ZoneKind Gc2ConsoleParser::classifyZone(const String& zoneType,
@@ -810,6 +866,7 @@ void Gc2ConsoleParser::processLine(const String& input) {
     line.trim();
     if (line.isEmpty()) return;
 
+    learnZoneType(line);
     bool recognized = parseZoneInfo(line);
     if (!recognized) recognized = parseZonePacket(line);
     if (!recognized) recognized = parseZoneSnapshot(line);

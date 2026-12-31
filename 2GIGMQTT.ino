@@ -13,6 +13,7 @@
 #include "PanelBridge.h"
 #include "ProvisioningPortal.h"
 #include "StatusLed.h"
+#include "UsbPassthrough.h"
 
 #if !defined(CONFIG_IDF_TARGET_ESP32S3)
 #error "Select the Waveshare ESP32-S3-Zero board in Arduino IDE."
@@ -30,6 +31,8 @@ PanelBridge panelBridge(credentialStore, consoleParser, gc2State, zoneMemory);
 MqttService mqttService(credentialStore, gc2State, panelBridge);
 OtaService otaService(credentialStore);
 StatusLed statusLed;
+UsbPassthrough usbPassthrough;
+bool passthroughActive = false;
 
 NetworkState networkState = NetworkState::Connecting;
 uint32_t networkStateStartedAt = 0;
@@ -181,6 +184,19 @@ void processFactoryResetButton() {
     delay(300);
     ESP.restart();
 }
+
+void startPassthrough() {
+    Serial.println(F("[usb] Passing USB through to the panel."));
+    provisioningPortal.stop();
+    mqttService.stopNetwork();
+    otaService.stopNetwork();
+    MDNS.end();
+    panelBridge.releaseForPassthrough();
+    WiFi.mode(WIFI_OFF);
+    usbPassthrough.begin();
+    statusLed.showPassthrough();
+    passthroughActive = true;
+}
 }  // namespace
 
 void setup() {
@@ -192,11 +208,14 @@ void setup() {
     // 256 bytes loses the firmware version and device identity.
     Serial.setTxBufferSize(2048);
 #endif
+#if USB_PASSTHROUGH_AVAILABLE
+    Serial.setRxBufferSize(AppConfig::kPassthroughBufferSize);
+#endif
     Serial.begin(115200);
 #if !ARDUINO_USB_CDC_ON_BOOT
 #warning "USB CDC On Boot is disabled: the bridge log will not appear on USB."
 #endif
-#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+#if ARDUINO_USB_CDC_ON_BOOT
     // The USB CDC console blocks each write for up to 100 ms when a host is
     // attached but not reading. That stall is long enough to overflow the
     // panel UART buffer, so never wait on the debug console.
@@ -231,6 +250,14 @@ void setup() {
 }
 
 void loop() {
+    if (passthroughActive) {
+        if (!usbPassthrough.loop()) delay(1);
+        return;
+    }
+    if (usbPassthrough.requested() || panelBridge.passthroughRequested()) {
+        startPassthrough();
+        return;
+    }
     statusLed.loop();
     processFactoryResetButton();
     processNetwork();

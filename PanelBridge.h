@@ -22,6 +22,10 @@ class PanelBridge {
     void loop();
     void setNetworkReady(bool ready);
     void stopNetwork();
+    // Hand the panel UART to USB passthrough. Only a restart takes it back.
+    void releaseForPassthrough();
+    // True after /passthrough is entered on the Telnet console.
+    bool passthroughRequested() const { return passthroughRequested_; }
     void requestAutoBaud();
     // Apply the saved listen-only choice. Until this is called for a
     // provisioned bridge, nothing is ever transmitted to the panel.
@@ -79,6 +83,7 @@ class PanelBridge {
     WiFiClient client_;
 
     bool networkReady_ = false;
+    bool passthroughRequested_ = false;
     bool serverStarted_ = false;
     uint32_t bootTime_ = 0;
     uint32_t currentBaud_ = 0;

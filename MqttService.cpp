@@ -83,7 +83,11 @@ void MqttService::setNetworkReady(bool ready) {
 
 void MqttService::stopNetwork() {
     networkReady_ = false;
-    if (client_.connected()) client_.disconnect();
+    if (client_.connected()) {
+        // A clean disconnect suppresses the broker's last-will message.
+        client_.publish(availabilityTopic_.c_str(), "offline", true);
+        client_.disconnect();
+    }
     transport_.stop();
 }
 

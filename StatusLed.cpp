@@ -24,6 +24,10 @@ void StatusLed::showRed() {
     rgbLedWrite(RGB_BUILTIN, kBrightness, 0, 0);
 }
 
+void StatusLed::showPassthrough() {
+    rgbLedWrite(RGB_BUILTIN, 0, 0, kBrightness);
+}
+
 void StatusLed::showOff() {
     rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
 }

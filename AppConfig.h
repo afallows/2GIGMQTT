@@ -9,7 +9,7 @@ namespace AppConfig {
 // kFirmwareVersion with every upload: besides naming the build, changing this
 // header forces the build timestamp in DeviceIdentity.cpp to be recompiled.
 constexpr char kFirmwareName[] = "GC2_BRIDGE";
-constexpr char kFirmwareVersion[] = "0.10.2";
+constexpr char kFirmwareVersion[] = "0.11.0";
 
 // Waveshare ESP32-S3-Zero. UART1 is routed away from UART0's boot-log pins so
 // startup output cannot be interpreted as a command by the panel.
@@ -90,6 +90,16 @@ constexpr uint32_t kFactoryResetHoldMs = 10000;
 // to ride out a blocking MQTT connect attempt without dropping panel bytes.
 constexpr size_t kPanelRxBufferSize = 32768;
 constexpr size_t kPanelTxBufferSize = 2048;
+// USB passthrough. The UART follows the baud rate the PC selects.
+// The panel's updater waits for a reply to each frame. The largest frame
+// is a 4 KB block, just over 8 KB if every byte is escaped, so these buffers
+// hold a whole frame and cannot overflow.
+constexpr uint32_t kPassthroughDefaultBaud = 115200;
+constexpr uint32_t kPassthroughMinBaud = 300;
+constexpr uint32_t kPassthroughMaxBaud = 5000000;
+constexpr size_t kPassthroughBufferSize = 16384;
+constexpr uint32_t kPassthroughTxReleaseMs = 2000;
+
 constexpr size_t kMaxConsoleCommandLength = 255;
 constexpr size_t kMaxQueuedConsoleCommands = 8;
 

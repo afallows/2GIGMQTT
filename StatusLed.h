@@ -7,6 +7,7 @@ class StatusLed {
     void begin(bool provisioned);
     void setProvisioned(bool provisioned);
     void loop();
+    void showPassthrough();
 
   private:
     static constexpr uint8_t kBrightness = 24;

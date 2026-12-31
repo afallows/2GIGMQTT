@@ -109,7 +109,9 @@ unnamed can be renamed in Home Assistant.
    Manager.
 2. Install **PubSubClient by Nick O'Leary** version 2.8 from Library Manager.
 3. Select **Waveshare ESP32-S3-Zero** as the board.
-4. Set **USB CDC On Boot** to **Enabled**.
+4. Set **USB CDC On Boot** to **Enabled**. To include
+   [USB passthrough](#usb-passthrough), also set **USB Mode** to
+   **USB-OTG (TinyUSB)**.
 5. Open `2GIGMQTT.ino`, compile, and upload.
 6. Open Serial Monitor at 115200 baud for status messages.
 
@@ -191,6 +193,7 @@ The ESP32 handles these local commands and never forwards them verbatim:
 | `/listen off` | Maintenance mode. Allows authenticated typed commands and resumes persistent debug-unlock supervision. |
 | `/unlock` | Immediately schedules the automatic debug-unlock sequence in monitor or maintenance mode. |
 | `/baud auto` | Stop the current UART and immediately restart automatic baud detection. |
+| `/passthrough` | Connect USB straight to the panel until RESET is pressed. Needs a PC on USB; see [USB passthrough](#usb-passthrough). |
 | `/baud 115200` | Immediately set the UART to the supplied hardware-valid baud rate. Any valid integer rate is accepted. |
 
 Normal typed panel commands are allowed only in maintenance mode and are paced
@@ -222,6 +225,44 @@ sensor identifier. Automatic trials run in the observed-panel order **19200,
 window unless recognizable text validates it sooner. Garbage never causes an
 early switch. Other hardware-valid rates remain available through `/baud` and
 the MQTT recovery control, but are not included in automatic detection.
+
+## USB passthrough
+
+The ESP32 can stand in for a USB-to-serial cable, for the panel's firmware
+updater or its console. The alarm bridge is offline while it does.
+
+**Arduino IDE settings:** USB Mode **USB-OTG (TinyUSB)** and USB CDC On Boot
+**Enabled**. With any other USB Mode the bridge works normally but passthrough
+is left out. Windows gives a TinyUSB build a different COM port number.
+
+**Power:** never connect USB and the panel's 3V3 wire together. Disconnect the
+3V3 (yellow) wire first and keep ground, GP5, and GP6 connected. USB also keeps
+the ESP32 running while the panel is power-cycled.
+
+The panel side follows the baud rate, parity, and stop bits chosen in the PC
+program, from 300 baud up, including changes made while connected. Passthrough
+starts, and the LED turns **blue**, when any of these happens:
+
+- the panel updater sends its connect message, at any baud rate
+- a PC program sends anything at a baud rate other than 115200
+- `/passthrough` is entered on the Telnet console, for a console at 115200; it
+  is refused unless a PC is connected by USB
+
+To update panel firmware, start connecting in the updater, wait for the blue
+LED, and then power-cycle the panel while the updater is still trying.
+
+Passthrough never ends by itself, and the PC cannot reset the ESP32 while it is
+on. **Press RESET to return to bridge mode.** Until then Wi-Fi, MQTT, Telnet,
+wireless upload, and the USB log are off, and only bytes from the PC reach the
+panel. **This applies even when listen-only is saved.**
+
+To upload ESP32 firmware over USB, press RESET first; if the upload cannot
+connect, hold BOOT while pressing RESET. Wireless upload also works.
+
+An interrupted update can leave the panel unable to start. Have a JTAG recovery
+path, disable sleep on the PC, and do a read-only operation first.
+To check the ESP32 and cable without a panel, run
+`tools/passthrough_loopback.py` with GP5 joined to GP6.
 
 ## MQTT topic layout
 

@@ -2,6 +2,7 @@
 
 #include "AppConfig.h"
 #include "DeviceIdentity.h"
+#include "UsbPassthrough.h"
 
 #include <driver/uart.h>
 #include <esp_idf_version.h>
@@ -154,6 +155,16 @@ void PanelBridge::stopNetwork() {
         serverStarted_ = false;
     }
     networkReady_ = false;
+}
+
+void PanelBridge::releaseForPassthrough() {
+    sendClientStatus(
+        "USB passthrough started; the bridge is offline until it restarts.");
+    flushClient(true);
+    abortAlarmControl("USB passthrough started");
+    stopNetwork();
+    panel_.end();
+    pinMode(AppConfig::kPanelTxPin, INPUT);
 }
 
 void PanelBridge::loop() {
@@ -1483,6 +1494,22 @@ bool PanelBridge::processLocalCommand(const String& command) {
             listenOnly_
                 ? "Listen-only is the saved setting; all UART transmissions are blocked."
                 : "Listen-only mode enabled until restart; all UART transmissions are blocked. Use /passive on to keep it.");
+        return true;
+    }
+
+    if (normalized == "/passthrough") {
+#if USB_PASSTHROUGH_AVAILABLE
+        // Only RESET ends passthrough, so never strand a bridge that has no PC.
+        if (UsbPassthrough::hostConnected()) {
+            passthroughRequested_ = true;
+        } else {
+            sendClientStatus(
+                "USB passthrough not started: no PC is connected to the ESP32's USB port.");
+        }
+#else
+        sendClientStatus(
+            "This build has no USB passthrough. Set USB Mode to USB-OTG (TinyUSB) and USB CDC On Boot to Enabled.");
+#endif
         return true;
     }
 

@@ -387,6 +387,10 @@ command was transmitted; the actual result is determined only from subsequent
 console state output. Strict `/listen on` mode rejects MQTT control and pauses
 unlock supervision.
 
+GC2 firmware 1.5 support is experimental. That version has no `arm_flags`
+command, so the bridge falls back to `arm_away 0`. The panel may then arm Stay
+instead of Away if no exit door opens during the exit delay.
+
 Physical zone bypass uses `panel/bypass/set` with a non-retained JSON payload:
 
 ```json

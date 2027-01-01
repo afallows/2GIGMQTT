@@ -139,17 +139,23 @@ bool Gc2ConsoleParser::parseZoneSnapshot(const String& line) {
     }
 
     // Output from the read-only `zones` command has a variable-width type
-    // column followed by one of these fixed state words.
+    // column, an optional "Bypassed" column, then one of these state words:
+    //   Zone 04  Perimeter  00123456  0000000D  Bypassed  CLOSED  (RCVR)
+    const bool bypassed = line.indexOf(" Bypassed ") >= 0;
     if (line.indexOf(" CLOSED ") >= 0) {
         state_.recordZoneState(static_cast<uint8_t>(zone), false, true);
-        state_.recordZoneBypass(static_cast<uint8_t>(zone), false, 0,
+        state_.recordZoneBypass(static_cast<uint8_t>(zone), bypassed, 0,
                                 "snapshot", "panel");
         return true;
     }
-    // The panel prints OPENED here. How it lists a zone that is both open and
-    // bypassed has not been observed, so leave the bypass state alone.
+    // A zone that is both open and bypassed has not been observed, so without
+    // the word here leave the bypass state alone.
     if (line.indexOf(" OPENED ") >= 0 || line.indexOf(" OPEN ") >= 0) {
         state_.recordZoneState(static_cast<uint8_t>(zone), true, true);
+        if (bypassed) {
+            state_.recordZoneBypass(static_cast<uint8_t>(zone), true, 0,
+                                    "snapshot", "panel");
+        }
         return true;
     }
     if (line.indexOf(" BYPASSED ") >= 0) {
@@ -158,6 +164,80 @@ bool Gc2ConsoleParser::parseZoneSnapshot(const String& line) {
         return true;
     }
     return false;
+}
+
+bool Gc2ConsoleParser::parseZoneTableRow(const String& line) {
+    // GC2 V1.5 answers `zones` with a table instead of state words:
+    //   Zone                    Bypass Open   RFID      Flags
+    //   02        Exit/Entry #1   0    0   00123456  0000010D
+    if (line.length() < 30 || !isdigit(line[0]) || !isdigit(line[1]) ||
+        line[2] != ' ') {
+        return false;
+    }
+    const int flagsAt = line.lastIndexOf(' ') + 1;
+    String head = line.substring(0, flagsAt);
+    head.trim();
+    const int rfIdAt = head.lastIndexOf(' ') + 1;
+    if (line.length() - flagsAt != 8 || head.length() - rfIdAt != 8) {
+        return false;
+    }
+    for (int index = 0; index < 8; ++index) {
+        if (!isxdigit(static_cast<unsigned char>(line[flagsAt + index])) ||
+            !isxdigit(static_cast<unsigned char>(head[rfIdAt + index]))) {
+            return false;
+        }
+    }
+    const String rest = collapseSpaces(head.substring(2, rfIdAt));
+    const int length = rest.length();
+    // "<type> <bypass> <open>", both flags a single 0 or 1.
+    if (length < 5 || rest[length - 2] != ' ' || rest[length - 4] != ' ') {
+        return false;
+    }
+    const char bypass = rest[length - 3];
+    const char open = rest[length - 1];
+    if ((bypass != '0' && bypass != '1') || (open != '0' && open != '1')) {
+        return false;
+    }
+    const int zone = line.substring(0, 2).toInt();
+    // Keyfobs and empty slots are listed as "Not Used" and have no state.
+    if (zone == 0 || zone >= Gc2State::kMaxZones ||
+        rest.startsWith("Not Used")) {
+        return true;
+    }
+    state_.recordZoneState(static_cast<uint8_t>(zone), open == '1', true);
+    state_.recordZoneBypass(static_cast<uint8_t>(zone), bypass == '1', 0,
+                            "snapshot", "panel");
+    return true;
+}
+
+bool Gc2ConsoleParser::parseZoneTroubleV15(const String& line) {
+    // GC2 V1.5 lists only current troubles, without '#', state or times:
+    //   0 Zone  0  ---  Panel Low Battery  ACK'd
+    //   2 Zone  0  ---  SW Loss of Supervision
+    // Other tables look similar, so accept this only as the reply to our poll.
+    if (troubleSnapshotStartedAt_ == 0) return false;
+    unsigned int slot = 0;
+    unsigned int zone = 0;
+    char device[16] = {};
+    int consumed = 0;
+    if (!isdigit(line[0]) ||
+        sscanf(line.c_str(), "%2u Zone %2u %15s %n", &slot, &zone, device,
+               &consumed) != 3 ||
+        consumed == 0 || slot >= Gc2State::kMaxTroubles ||
+        zone >= Gc2State::kMaxZones) {
+        return false;
+    }
+    String description = collapseSpaces(line.substring(consumed));
+    const bool acknowledged = description.endsWith("ACK'd");
+    if (acknowledged) {
+        description.remove(description.length() - strlen("ACK'd"));
+        description.trim();
+    }
+    if (description.isEmpty()) return false;
+    state_.recordTrouble(static_cast<uint8_t>(slot),
+                         static_cast<uint8_t>(zone), device, description, true,
+                         acknowledged, 0, 0);
+    return true;
 }
 
 bool Gc2ConsoleParser::parseZoneState(const String& line) {
@@ -620,8 +700,30 @@ bool Gc2ConsoleParser::parseBattery(const String& line) {
 }
 
 bool Gc2ConsoleParser::parseBuildInfo(const String& line) {
-    if (!line.startsWith("BUILDINFO:")) return false;
     unsigned long build = 0;
+    // GC2 V1.5 has no BUILDINFO: line; its build_info reply is a block:
+    //   Build Info:
+    //     Version                   6001
+    //     Version String            V1.5
+    if (line == "Build Info:") {
+        blockBuild_ = 0;
+        inBuildInfoBlock_ = !buildInfoLineSeen_;
+        return true;
+    }
+    if (inBuildInfoBlock_ && line.startsWith("Version ")) {
+        char text[40] = {};
+        if (sscanf(line.c_str(), "Version String %39s", text) == 1) {
+            inBuildInfoBlock_ = false;
+            if (blockBuild_ != 0) {
+                state_.recordFirmware(blockBuild_, String(text));
+            }
+        } else if (sscanf(line.c_str(), "Version %lu", &build) == 1) {
+            blockBuild_ = static_cast<uint32_t>(build);
+        }
+        return true;
+    }
+    if (!line.startsWith("BUILDINFO:")) return false;
+    buildInfoLineSeen_ = true;
     char version[80] = {};
     if (sscanf(line.c_str(), "BUILDINFO: %lu %79s", &build, version) != 2) {
         return false;
@@ -870,6 +972,8 @@ void Gc2ConsoleParser::processLine(const String& input) {
     bool recognized = parseZoneInfo(line);
     if (!recognized) recognized = parseZonePacket(line);
     if (!recognized) recognized = parseZoneSnapshot(line);
+    if (!recognized) recognized = parseZoneTableRow(line);
+    if (!recognized) recognized = parseZoneTroubleV15(line);
     if (!recognized) recognized = parseZoneState(line);
     if (!recognized) recognized = parseZoneEvent(line);
     if (!recognized) recognized = parseZoneTrouble(line);
@@ -883,7 +987,8 @@ void Gc2ConsoleParser::processLine(const String& input) {
     if (!recognized) recognized = parseSounderVolume(line);
     if (!recognized) recognized = parseBuildInfo(line);
 
-    if (line.indexOf("SW supervisory packet received") >= 0) {
+    if (line.indexOf("SW supervisory packet received") >= 0 ||
+        line.indexOf("SecureWireless supervisory packet received") >= 0) {
         state_.recordRfSupervision();
         recognized = true;
     }

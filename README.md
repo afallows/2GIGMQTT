@@ -256,6 +256,13 @@ on. **Press RESET to return to bridge mode.** Until then Wi-Fi, MQTT, Telnet,
 wireless upload, and the USB log are off, and only bytes from the PC reach the
 panel. **This applies even when listen-only is saved.**
 
+The panel's 345 MHz receiver shares the line that the bridge sends on, and a
+panel that starts while that line is driven may not find its receiver. So the
+bridge holds the line for the whole update and lets go when the updater restarts
+the panel, or when the updater closes the port. With a console, it lets go after
+2 seconds without input. If sensors are missing after an update, press RESET on
+the ESP32 and then power-cycle the panel.
+
 To upload ESP32 firmware over USB, press RESET first; if the upload cannot
 connect, hold BOOT while pressing RESET. Wireless upload also works.
 

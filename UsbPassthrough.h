@@ -12,27 +12,41 @@
 #define USB_PASSTHROUGH_AVAILABLE 0
 #endif
 
-// Recognizes the GC2 updater's CONNECT frame ("knock") in the USB stream. The
-// updater repeats it about every 30 ms while the panel is power-cycled, so
-// missing the first few is harmless.
-class KnockDetector {
+// Recognizes one of the GC2 updater's fixed seven-byte frames in the USB
+// stream. 0x7E is escaped inside frames, so firmware data can never match.
+class FrameDetector {
   public:
+    // "Knock": repeated about every 30 ms while the panel is power-cycled, so
+    // missing the first few is harmless.
+    static constexpr uint8_t kConnect = 0x01;
+    // Sent (twice) at the end of an update; the panel then restarts.
+    static constexpr uint8_t kReset = 0x0B;
+
+    constexpr FrameDetector(uint8_t command, uint8_t crcLow, uint8_t crcHigh)
+        : frame_{0x7E, 0x01, 0x00, command, crcLow, crcHigh, 0x7E} {}
+
     constexpr bool feed(uint8_t value) {
-        if (value == kKnock[matched_]) {
-            if (++matched_ < sizeof(kKnock)) return false;
+        if (value == frame_[matched_]) {
+            if (++matched_ < sizeof(frame_)) return false;
             // The closing flag may also open the next frame.
             matched_ = 1;
             return true;
         }
-        matched_ = value == kKnock[0] ? 1 : 0;
+        matched_ = value == frame_[0] ? 1 : 0;
         return false;
     }
 
   private:
-    static constexpr uint8_t kKnock[] = {0x7E, 0x01, 0x00, 0x01,
-                                         0xF1, 0xE1, 0x7E};
+    uint8_t frame_[7];
     size_t matched_ = 0;
 };
+
+constexpr FrameDetector makeKnockDetector() {
+    return FrameDetector(FrameDetector::kConnect, 0xF1, 0xE1);
+}
+constexpr FrameDetector makeResetDetector() {
+    return FrameDetector(FrameDetector::kReset, 0xAB, 0x4E);
+}
 
 // Turns the board into a USB-to-panel serial cable so the panel's own firmware
 // updater can be used through it, at whatever baud rate and format the PC
@@ -55,11 +69,17 @@ class UsbPassthrough {
         uint32_t config;
     };
 
-    KnockDetector knock_;
+    FrameDetector knock_ = makeKnockDetector();
+    FrameDetector reset_ = makeResetDetector();
     LineSettings line_{};
     bool txAttached_ = false;
-    // An updater has knocked at the current baud rate.
+    // An updater has knocked and has not finished: TX must stay attached.
     bool updaterSession_ = false;
+    // The panel has sent something since the updater first knocked.
+    bool panelAnswered_ = false;
+    // The updater told the panel to restart; release TX without delay.
+    bool resetSent_ = false;
+    bool hostPortOpen_ = false;
     uint32_t lastHostByteAt_ = 0;
     uint8_t toHost_[512];
     size_t toHostCount_ = 0;
@@ -72,4 +92,6 @@ class UsbPassthrough {
     bool pumpPanelToHost();
     void attachTx();
     void releaseTx();
+    void trackHostPort();
+    bool txReleaseDue() const;
 };

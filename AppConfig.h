@@ -99,6 +99,8 @@ constexpr uint32_t kPassthroughMinBaud = 300;
 constexpr uint32_t kPassthroughMaxBaud = 5000000;
 constexpr size_t kPassthroughBufferSize = 16384;
 constexpr uint32_t kPassthroughTxReleaseMs = 2000;
+// After the updater's restart command; the panel must not start with TX driven.
+constexpr uint32_t kPassthroughResetReleaseMs = 20;
 
 constexpr size_t kMaxConsoleCommandLength = 255;
 constexpr size_t kMaxQueuedConsoleCommands = 8;

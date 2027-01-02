@@ -895,6 +895,8 @@ void PanelBridge::processZwave() {
         // reason to start over.
         zwave_.setLink(ZwaveLink::Locked, millis());
     }
+    const bool lagging = !deadlineReached(pollBackoffUntil_);
+    zwave_.pauseReads(lagging);
     zwave_.loop(millis());
 
     // Alarm commands, the unlock and typed commands all go first.
@@ -909,7 +911,6 @@ void PanelBridge::processZwave() {
     // The polls need a pause, which a steady stream of commands never leaves.
     // Hold the commands back once one is late, but let one through between two
     // late polls: a lock command doesn't live long enough to wait for several.
-    const bool lagging = !deadlineReached(pollBackoffUntil_);
     const bool pollFirst =
         !lagging && lastPollAt_ != lastPanelCommandAt_ &&
         (monitorPollLate() ||

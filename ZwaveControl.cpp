@@ -447,16 +447,28 @@ uint8_t ZwaveControl::findPing(uint8_t node) const {
 // that doesn't answer can hold up what the panel sends after it for so long
 // that a lock command behind several of them would come too late.
 uint8_t ZwaveControl::nextPing(uint32_t nowMs) const {
+    for (uint8_t index = kMaxCommands; index < kSlots; ++index) {
+        const Stage stage = storage_->commands[index].stage;
+        if (stage == Stage::AwaitAck || stage == Stage::AwaitResult) {
+            return kNone;
+        }
+    }
+    return oldestPing(Stage::Waiting, nowMs);
+}
+
+uint8_t ZwaveControl::pingToPoll(uint32_t nowMs) const {
+    if (storage_ == nullptr) return 0;
+    const uint8_t index = oldestPing(Stage::AwaitPoll, nowMs);
+    return index == kNone ? 0 : storage_->commands[index].node;
+}
+
+uint8_t ZwaveControl::oldestPing(Stage stage, uint32_t nowMs) const {
     uint8_t found = kNone;
     uint32_t longest = 0;
     for (uint8_t index = kMaxCommands; index < kSlots; ++index) {
         const Command& ping = storage_->commands[index];
-        if (ping.stage == Stage::AwaitAck || ping.stage == Stage::AwaitResult) {
-            return kNone;
-        }
         const uint32_t waited = nowMs - ping.receivedMs;
-        if (ping.stage == Stage::Waiting &&
-            (found == kNone || waited > longest)) {
+        if (ping.stage == stage && (found == kNone || waited > longest)) {
             found = index;
             longest = waited;
         }
@@ -609,7 +621,9 @@ const char* ZwaveControl::nextLine(const ZwaveDevices& devices,
             command.property, command.value, line_);
         if (check == ZwaveCheck::Ok) return line_;
         // After a restart the list comes first; the command may outlast that.
-        if (check == ZwaveCheck::NotReady || check == ZwaveCheck::Clock) {
+        // A ping ends, as its sender is waiting for it.
+        if (!ping && (check == ZwaveCheck::NotReady ||
+                      check == ZwaveCheck::Clock)) {
             return nullptr;
         }
         if (!ping) removeWaiting(0);

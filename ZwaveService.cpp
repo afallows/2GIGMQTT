@@ -142,7 +142,7 @@ void ZwaveService::loop(uint32_t nowMs) {
     if (back != 0) control_.askState(back);
     // A read that can't go out even then, on a busy panel, gives the commands
     // another turn.
-    if (!readWaiting() ||
+    if (!readWaiting(nowMs) ||
         nowMs - readWaitingMs_ >= kReadMaxWaitMs + kHoldMs) {
         readWaitingMs_ = nowMs;
     }
@@ -188,8 +188,16 @@ void ZwaveService::request(const char* json, size_t length, uint32_t nowMs,
     control_.request(json, length, devices_, reason, nowMs, ping);
 }
 
-bool ZwaveService::readWaiting() const {
-    return link_ == ZwaveLink::Open && synced_ && !devices_.waiting() &&
+// Whether nextRead() would be asked, and could give a line. Between two tries
+// of a hello, and after the last, it does not.
+bool ZwaveService::canRead(uint32_t nowMs) const {
+    return !readsPaused_ &&
+           (helloWanted_ ? isDue(nextHelloMs_, nowMs) : helloHeard_);
+}
+
+bool ZwaveService::readWaiting(uint32_t nowMs) const {
+    return link_ == ZwaveLink::Open && synced_ && canRead(nowMs) &&
+           !helloSent_ && !devices_.waiting() &&
            (control_.pollNode() != 0 ||
             devices_.nextStep().kind != ZwaveStepKind::None);
 }
@@ -204,9 +212,26 @@ const char* ZwaveService::nextCommand(uint32_t nowMs) {
         !control_.awaitingAck()) {
         return nullptr;
     }
-    if (readWaiting() && !pingFirst_ && pingNext(nowMs)) return nullptr;
+    if (!pingFirst_ && nowMs - readWaitingMs_ < kPingYieldMs &&
+        readWaiting(nowMs) && pingNext(nowMs)) {
+        return nullptr;
+    }
     line_ = Line::Command;
-    return control_.nextLine(devices_, nowMs);
+    const char* command = control_.nextLine(devices_, nowMs);
+    if (command != nullptr || canRead(nowMs) || control_.awaitingAck() ||
+        helloSent_ || devices_.waiting()) {
+        return command;
+    }
+    // Someone waits for this one, although it is a read.
+    const uint8_t node = control_.pingToPoll(nowMs);
+    if (node == 0) return nullptr;
+    if (buildZwavePoll(devices_, node, text_) != ZwaveCheck::Ok) {
+        control_.dropPoll(node);
+        return nullptr;
+    }
+    line_ = Line::Poll;
+    step_.node = node;
+    return text_;
 }
 
 const char* ZwaveService::nextRead(uint32_t nowMs) {

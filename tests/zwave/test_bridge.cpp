@@ -768,6 +768,82 @@ static void testPing(bool panelPing) {
           "{\"request_id\":\"Ping-2\",\"node\":6,\"status\":\"failed\","
           "\"reason\":\"unavailable\"}");
 }
+// The panel reports that its display task is behind, and for a minute the
+// bridge only sends what someone asks for. That includes a ping, also when the
+// poll that follows the one before is still to come.
+static void testPingWhileLagging() {
+    for (const bool panelPing : {false, true}) {
+        Rig rig;
+        rig.panel.ping = panelPing;
+        rig.start();
+        rig.run(60000);
+        const auto isPing = [panelPing](const string& line) {
+            return panelPing ? has(line, " ping 1 ") : has(line, "zwb_poll ");
+        };
+        const auto ping = [&rig](int node, const string& id) {
+            rig.message("zwave/ping", "{\"node\":" + std::to_string(node) +
+                                          ",\"request_id\":\"" + id + "\"}");
+        };
+        size_t before = rig.sent.size();
+        ping(5, "first");
+        CHECK(rig.runUntil(
+            [&] {
+                return rig.sent.size() > before && isPing(rig.sent.back().line);
+            },
+            20000));
+        for (int index = 0; index < 5; ++index) rig.light(index);
+        rig.run(200);
+        rig.panel.say(hostMillis, "UI TIMER lag 3");
+        rig.run(100);
+        const uint32_t lagged = hostMillis;
+        before = rig.sent.size();
+        for (const int node : {6, 20, 30}) {
+            const size_t from = rig.sent.size();
+            const string id = "Lag-" + std::to_string(node);
+            ping(node, id);
+            CHECK(rig.runUntil(
+                [&] {
+                    for (size_t at = from; at < rig.sent.size(); ++at) {
+                        if (isPing(rig.sent[at].line)) return true;
+                    }
+                    return false;
+                },
+                10000));
+            rig.run(6000);
+            const string status = rig.topic("zwave/ping_status");
+            CHECK(has(status, id) &&
+                  has(status, panelPing ? "answered" : "unknown"));
+        }
+        // Nothing else went out, and the commands came first.
+        rig.run(59000 - (hostMillis - lagged));
+        size_t others = 0;
+        for (size_t at = before; at < rig.sent.size(); ++at) {
+            if (!isPing(rig.sent[at].line)) ++others;
+        }
+        CHECK(others == static_cast<size_t>(rig.count("zwb_set", before)) -
+                            (panelPing ? 3 : 0));
+        CHECK(rig.sent.size() - before == others + 3);
+        CHECK(rig.count("zwb_poll", before) == (panelPing ? 0 : 3));
+        // Then the reads go on.
+        before = rig.sent.size();
+        rig.run(90000);
+        CHECK(rig.count("zones", before) >= 2);
+        CHECK(rig.count(panelPing ? "zwb_poll" : "zwb_get", before) >= 3);
+
+        // A panel that stays behind for an hour.
+        for (int round = 0; round < 180; ++round) {
+            if (round % 2 == 0) rig.panel.say(hostMillis, "UI TIMER lag 3");
+            const int node = round % 3 == 0 ? 5 : 6;
+            const string id = "Hour-" + std::to_string(round);
+            ping(node, id);
+            if (round % 7 == 3) rig.light(round);
+            rig.run(20000);
+            const string status = rig.topic("zwave/ping_status");
+            CHECK(has(status, "\"" + id + "\"") && !has(status, "\"sent\"") &&
+                  !has(status, "busy"));
+        }
+    }
+}
 static void testBridgePing() { testPing(false); }
 static void testPanelPing() { testPing(true); }
 
@@ -916,6 +992,7 @@ int main() {
         {"telnet", testTelnet}, {"passthrough", testPassthrough},
         {"broker away", testBrokerAway}, {"ping", testBridgePing},
         {"panel ping", testPanelPing},
+        {"ping while lagging", testPingWhileLagging},
         {"long uptime", testLongUptime},
         {"quiet weeks", testQuietWeeks},
     };

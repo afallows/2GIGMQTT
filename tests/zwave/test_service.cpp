@@ -4,6 +4,7 @@
 
 #include <string.h>
 
+#include <algorithm>
 #include <functional>
 #include <set>
 
@@ -39,6 +40,10 @@ struct Rig {
     uint32_t lastCommand = 0;
     uint32_t nextPublish = 0;
     bool busy = false;  // An alarm command waits.
+    bool noReads = false;
+    uint32_t lagFrom = 0;  // The last lag report, or 0.
+    uint32_t pingHeld = 0;  // How long one has waited for nothing else.
+    uint32_t pingHeldLongest = 0;
     bool mqtt = true;
     struct Sent {
         uint32_t at;
@@ -102,16 +107,26 @@ struct Rig {
             panel.output.pop_front();
             CHECK(service.handleLine(line.data(), line.size(), now) ==
                   has(line, "ZWB1 "));
+            if (has(line, "UI TIMER lag")) lagFrom = now;
         }
+        if (now - lagFrom >= 60000) lagFrom = 0;
+        service.pauseReads(lagFrom != 0);
         service.loop(now);
+        const bool held =
+            service.available() && !busy &&
+            (service.pingNext(now) || service.control().pingToPoll(now) != 0);
+        pingHeld = held ? pingHeld + 5 : 0;
+        pingHeldLongest = std::max(pingHeldLongest, pingHeld);
         if (service.link() == ZwaveLink::Open && !busy &&
             now - lastCommand >= 1000) {
             const char* line = service.nextCommand(now);
-            if (line == nullptr && now - lastCommand >= 5000) {
+            if (line == nullptr && lagFrom == 0 && !noReads &&
+                now - lastCommand >= 5000) {
                 line = service.nextRead(now);
             }
             if (line != nullptr) {
                 sent.push_back({now, line});
+                pingHeld = 0;
                 service.sent(now);
                 if (has(line, "zwb_set") && !has(line, "zwb_set 0 ")) {
                     ids[service.control().activeRequestId()].insert(
@@ -1609,6 +1624,72 @@ static void testPingDetails() {
     CHECK(late.pingStory("a") == "sent failed:late");
 }
 
+// Nothing else may leave a ping waiting for a read that isn't going to be sent.
+static void testPingWithoutReads() {
+    for (const bool panelPing : {false, true}) {
+        // Twice no answer to a hello that was only meant to set the clock:
+        // the next one is repeated with long breaks, and then given up.
+        Rig rig;
+        rig.panel.ping = panelPing;
+        rig.start();
+        rig.panel.stock = true;
+        rig.panel.say(rig.now, simRecord("t=ack id=9 r=no e=late"));
+        rig.run(20000);
+        CHECK(rig.count("zwb_hello") == 2);
+        rig.panel.stock = false;
+        const size_t before = rig.sent.size();
+        CHECK(rig.runUntil(
+            [&] {
+                if (rig.sent.size() > before &&
+                    rig.sent.back().line == "zwb_hello") {
+                    rig.panel.output.clear();
+                }
+                return rig.count("zwb_hello", before) == 1;
+            },
+            700000));
+        rig.panel.output.clear();
+        CHECK(rig.available());
+        rig.run(5000);
+        rig.pingHeldLongest = 0;
+        for (const int node : {5, 6, 5}) {
+            const string id = "h" + std::to_string(rig.now);
+            rig.ping(id, node);
+            rig.run(6000);
+            CHECK(rig.pingStory(id) ==
+                  (panelPing ? "sent answered" : "sent unknown"));
+        }
+        CHECK(rig.count("zwb_hello", before) == 1);
+        CHECK(rig.pingHeldLongest < 7000);
+
+        // The caller has no time for reads, and doesn't say so.
+        Rig held;
+        held.panel.ping = true;
+        held.start();
+        held.noReads = true;
+        held.ping("a", 5);
+        held.run(6000);
+        for (const int node : {6, 20}) {
+            const string id = "n" + std::to_string(node);
+            held.ping(id, node);
+            held.run(25000);
+            CHECK(held.pingStory(id) == "sent answered");
+        }
+
+        // The panel has been behind for so long that its clock is not known.
+        Rig old;
+        old.panel.ping = panelPing;
+        old.start();
+        for (int minute = 0; minute < 35; ++minute) {
+            old.panel.say(old.now, "UI TIMER lag 3");
+            old.run(59000);
+        }
+        old.ping("a", 5);
+        old.run(7000);
+        CHECK(old.pingStory("a") ==
+              (panelPing ? "failed:unavailable" : "sent unknown"));
+    }
+}
+
 static void testComesBack() {
     Rig rig;
     rig.panel.build = 20011;
@@ -1842,7 +1923,7 @@ static void testChaos() {
         int commands = 0;
         int pings = 0;
         for (int turn = 0; turn < 400; ++turn) {
-            switch (rand() % 21) {
+            switch (rand() % 22) {
                 case 0: rig.panel.loseAcks = rand() % 3; break;
                 case 1: rig.panel.loseResults = rand() % 3; break;
                 case 2: rig.panel.damageCommands = rand() % 3; break;
@@ -1896,6 +1977,12 @@ static void testChaos() {
                     rig.panel.announce(20, rig.now);
                     break;
                 }
+                case 21:
+                    // Each stops the reads for a minute.
+                    if (rand() % 6 == 0) {
+                        rig.panel.say(rig.now, "UI TIMER lag 3");
+                    }
+                    break;
                 case 11: case 12:
                     rig.command("c" + std::to_string(commands++), 5, 0, "on",
                                 rand() % 2 == 0 ? "true" : "false");
@@ -1948,6 +2035,7 @@ static void testChaos() {
             commandsRun += ran;
         }
         CHECK(rig.available() && rig.panel.overlappingPings == 0);
+        CHECK(rig.pingHeldLongest < 25000);
         for (const auto& device : rig.panel.devices) {
             char topic[32];
             snprintf(topic, sizeof(topic), "zwave/%03d/state", device.first);
@@ -1989,6 +2077,7 @@ int main() {
         {"panel ping", testPanelPing}, {"ping overlap", testPingOverlap},
         {"ping ends", testPingEnds},
         {"ping flood", testPingFlood}, {"ping details", testPingDetails},
+        {"ping without reads", testPingWithoutReads},
         {"comes back", testComesBack},
         {"failed device", testFailedDevice},
         {"refused lock", testRefusedLock}, {"wrap", testWrap},

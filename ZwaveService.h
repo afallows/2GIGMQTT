@@ -28,6 +28,8 @@ class ZwaveService {
     // which it pauses at most as long as the second.
     static constexpr uint32_t kReadMaxWaitMs = 60000;
     static constexpr uint32_t kHoldMs = 10000;
+    // A ping lets a waiting read go first for no longer than this.
+    static constexpr uint32_t kPingYieldMs = 20000;
 
     // Gets the parts of a line that are not records, such as another line that
     // lost its own line end. damaged: it may hold pieces of a record.
@@ -44,6 +46,8 @@ class ZwaveService {
     // A change to Open starts a new sync. The regular check of the debug
     // unlock is no change, so a stock panel isn't asked again each time.
     void setLink(ZwaveLink link, uint32_t nowMs);
+    // The caller asks for no reads now, so nothing may wait for one.
+    void pauseReads(bool paused) { readsPaused_ = paused; }
     void loop(uint32_t nowMs);
 
     // The next line to send, or null. Commands for devices and everything
@@ -96,6 +100,7 @@ class ZwaveService {
     bool clockSent_ = false;
     bool clockAsked_ = false;  // clockAskedMs_ holds a time.
     uint32_t clockAskedMs_ = 0;
+    bool readsPaused_ = false;
     uint32_t readWaitingMs_ = 0;  // Since when a read has been waiting.
     Line line_ = Line::None;
     ZwaveStep step_{ZwaveStepKind::None, 0};
@@ -107,5 +112,6 @@ class ZwaveService {
     void applyHello(ZwaveDevices::Outcome outcome, uint32_t nowMs);
     void loseSync(ZwaveFailure reason);
     void askClock(uint32_t nowMs);
-    bool readWaiting() const;
+    bool canRead(uint32_t nowMs) const;
+    bool readWaiting(uint32_t nowMs) const;
 };

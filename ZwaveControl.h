@@ -94,6 +94,8 @@ class ZwaveControl {
     bool lockWaiting() const;
     // A new ping goes out next, as nothing else is waiting.
     bool pingNext(uint32_t nowMs) const;
+    // The device whose ping by zwb_poll waits longest, or 0.
+    uint8_t pingToPoll(uint32_t nowMs) const;
     // Of the command that waits for its ack, or null.
     const char* activeRequestId() const;
 
@@ -168,6 +170,7 @@ class ZwaveControl {
     ZwaveFailure checkPing(const ZwaveDevices& devices, Command& ping) const;
     uint8_t findPing(uint8_t node) const;
     uint8_t nextPing(uint32_t nowMs) const;
+    uint8_t oldestPing(Stage stage, uint32_t nowMs) const;
     uint8_t nextIndex(uint32_t nowMs) const;
     void clearPoll(uint8_t node);
     uint8_t findId(uint16_t id) const;

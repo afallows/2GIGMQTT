@@ -30,7 +30,8 @@ The bridge publishes `config`, `state` and `availability` of a node before the `
 
 - `kind`: `switch`, `dimmer`, `lock`, `thermostat`, `sensor`, `other`.
 - `channels`: 2 or more means a multi-relay device; its relays are channels 1, 2 and so on.
-- `zone`: the alarm zone this sensor is linked to, or `0`.
+- `zone`: the alarm zone this sensor is linked to, `0` for none, or `null` while the panel doesn't know. Don't create or remove a contact entity while it is `null`.
+- `security`: `none`, `s0`, `s2u`, `s2a`, `s2c` or `unknown`.
 - `controllable`: whether the panel can control this device at all.
 - `capabilities` is `{}` for anything but a thermostat. An unknown limit is `null`.
 - An empty message means the node was removed.
@@ -60,7 +61,7 @@ The first is for the whole device, the second for one relay of a multi-relay dev
 
 ## `zwave/<node>/availability`
 
-`online` or `offline`, from the panel's own failed-device mark.
+`online` or `offline`, from the panel's own failed-device mark. A device the panel hasn't judged yet is `online`.
 
 ## `zwave/set`
 

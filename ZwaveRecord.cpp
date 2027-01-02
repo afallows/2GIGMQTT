@@ -244,17 +244,29 @@ bool splitFields(const char* body, size_t length, Text (&fields)[kKeyCount]) {
     return true;
 }
 
-bool parseDevice(const Text (&fields)[kKeyCount], ZwaveDeviceRecord& device) {
+// The records of a page are counted, and a device with a wrong count is read
+// again. So a dev, cap or st record is used whenever it says which device it is
+// about: otherwise one device with an odd value would keep the list incomplete
+// for ever, and with it every other device unavailable.
+ZwaveParse wholeIf(bool whole) {
+    return whole ? ZwaveParse::Valid : ZwaveParse::Partial;
+}
+
+ZwaveParse parseDevice(const Text (&fields)[kKeyCount],
+                       ZwaveDeviceRecord& device) {
     const Text& kind = fields[kKind];
     const Text& security = fields[kSecurity];
     const Text& reachable = fields[kReachable];
     const Text& zone = fields[kZone];
     const Text& control = fields[kControl];
-    if (!readNumber(fields[kNode], 1, kZwaveMaxNode, device.node) ||
-        !readNumber(fields[kChannels], 1, kZwaveMaxChannel, device.channels) ||
-        !readNumber(fields[kRecords], 0, UINT16_MAX, device.recordCount) ||
-        kind.length == 0 || security.length == 0) {
-        return false;
+    if (!readNumber(fields[kNode], 1, kZwaveMaxNode, device.node)) {
+        return ZwaveParse::Malformed;
+    }
+    bool whole = kind.length != 0 && security.length != 0;
+    if (!readNumber(fields[kRecords], 0, kZwaveCountUnknown - 1,
+                    device.recordCount)) {
+        device.recordCount = kZwaveCountUnknown;
+        whole = false;
     }
     const int kindIndex = findWord(kind, kKinds, countOf(kKinds));
     device.kind = kindIndex < 0 ? ZwaveKind::Other
@@ -267,38 +279,57 @@ bool parseDevice(const Text (&fields)[kKeyCount], ZwaveDeviceRecord& device) {
     if (reachable.is("-")) {
         device.reachable = ZwaveReachable::Unknown;
     } else if (!readNumber(reachable, 0, 1, device.reachable)) {
-        return false;
+        device.reachable = ZwaveReachable::Unknown;
+        whole = false;
     }
     if (zone.is("-")) {
         device.zone = kZwaveZoneUnknown;
     } else if (!readNumber(zone, 0, kZwaveZoneUnknown - 1, device.zone)) {
-        return false;
+        device.zone = kZwaveZoneUnknown;
+        whole = false;
     }
     device.controllable = true;
     if (control.is("-")) {
         device.controllable = false;
     } else if (control.data != nullptr &&
                !readNumber(control, 0, 1, device.controllable)) {
-        return false;
+        device.controllable = false;
+        whole = false;
     }
-    return parseName(fields[kName], device.name);
+    if (!readNumber(fields[kChannels], 1, kZwaveMaxChannel, device.channels)) {
+        // As the panel itself describes a device it hasn't read fully.
+        device.channels = 1;
+        device.controllable = false;
+        whole = false;
+    }
+    if (!parseName(fields[kName], device.name)) {
+        device.name[0] = '\0';
+        whole = false;
+    }
+    return wholeIf(whole);
 }
 
-bool parseState(const Text (&fields)[kKeyCount], ZwaveStateRecord& state) {
-    if (!readNumber(fields[kNode], 1, kZwaveMaxNode, state.node) ||
-        !readNumber(fields[kChannel], 0, kZwaveMaxChannel, state.channel) ||
-        fields[kProperty].length == 0 || fields[kSource].length == 0) {
-        return false;
+ZwaveParse parseState(const Text (&fields)[kKeyCount],
+                      ZwaveStateRecord& state) {
+    if (!readNumber(fields[kNode], 1, kZwaveMaxNode, state.node)) {
+        return ZwaveParse::Malformed;
     }
+    const bool placed =
+        readNumber(fields[kChannel], 0, kZwaveMaxChannel, state.channel) &&
+        fields[kProperty].length != 0;
+    if (!placed) state.channel = 0;
     const int property =
         findWord(fields[kProperty], kProperties, countOf(kProperties));
-    state.property = property < 0 ? ZwaveProperty::Unknown
-                                  : static_cast<ZwaveProperty>(property);
+    state.property = property < 0 || !placed
+                         ? ZwaveProperty::Unknown
+                         : static_cast<ZwaveProperty>(property);
     // An unknown source is trusted least.
     const int source = findWord(fields[kSource], kSources, countOf(kSources));
     state.source =
         source < 0 ? ZwaveSource::Old : static_cast<ZwaveSource>(source);
-    return parseValue(fields[kValue], state.property, state.value);
+    const bool valued = parseValue(fields[kValue], state.property, state.value);
+    if (!valued) state.value = kZwaveUnknown;
+    return wholeIf(placed && valued && fields[kSource].length != 0);
 }
 
 // "off,heat,cool" becomes one bit per word. A word this version does not know
@@ -326,42 +357,57 @@ bool parseLimit(const Text& text, int16_t& limit) {
     return text.is("-") || parseTenths(text, limit);
 }
 
-bool parseCapability(const Text (&fields)[kKeyCount],
-                     ZwaveCapabilityRecord& capability) {
-    if (!readNumber(fields[kNode], 1, kZwaveMaxNode, capability.node) ||
-        !readNumber(fields[kChannel], 0, kZwaveMaxChannel,
-                    capability.channel) ||
-        fields[kProperty].length == 0) {
-        return false;
+ZwaveParse parseCapability(const Text (&fields)[kKeyCount],
+                           ZwaveCapabilityRecord& capability) {
+    if (!readNumber(fields[kNode], 1, kZwaveMaxNode, capability.node)) {
+        return ZwaveParse::Malformed;
     }
+    const bool placed = readNumber(fields[kChannel], 0, kZwaveMaxChannel,
+                                   capability.channel) &&
+                        fields[kProperty].length != 0;
+    if (!placed) capability.channel = 0;
     const int property =
         findWord(fields[kProperty], kProperties, countOf(kProperties));
-    capability.property = property < 0 ? ZwaveProperty::Unknown
-                                       : static_cast<ZwaveProperty>(property);
+    capability.property = property < 0 || !placed
+                              ? ZwaveProperty::Unknown
+                              : static_cast<ZwaveProperty>(property);
     capability.values = 0;
     capability.minimum = kZwaveUnknown;
     capability.maximum = kZwaveUnknown;
     capability.step = kZwaveUnknown;
+    bool whole = true;
     switch (capability.property) {
         case ZwaveProperty::Mode:
-            return parseWordSet(fields[kValues], kModes, countOf(kModes),
-                                capability.values);
+            whole = parseWordSet(fields[kValues], kModes, countOf(kModes),
+                                 capability.values);
+            break;
         case ZwaveProperty::Fan:
-            return parseWordSet(fields[kValues], kFans, countOf(kFans),
-                                capability.values);
+            whole = parseWordSet(fields[kValues], kFans, countOf(kFans),
+                                 capability.values);
+            break;
         case ZwaveProperty::Heat:
-        case ZwaveProperty::Cool:
-            return parseLimit(fields[kMinimum], capability.minimum) &&
-                   parseLimit(fields[kMaximum], capability.maximum) &&
-                   parseLimit(fields[kStep], capability.step) &&
-                   (capability.step == kZwaveUnknown || capability.step > 0) &&
-                   (capability.minimum == kZwaveUnknown ||
-                    capability.maximum == kZwaveUnknown ||
-                    capability.minimum <= capability.maximum);
+        case ZwaveProperty::Cool: {
+            const bool minimum =
+                parseLimit(fields[kMinimum], capability.minimum);
+            const bool maximum =
+                parseLimit(fields[kMaximum], capability.maximum);
+            const bool step = parseLimit(fields[kStep], capability.step) &&
+                              (capability.step == kZwaveUnknown ||
+                               capability.step > 0);
+            const bool ordered = capability.minimum == kZwaveUnknown ||
+                                 capability.maximum == kZwaveUnknown ||
+                                 capability.minimum <= capability.maximum;
+            if (!minimum || !ordered) capability.minimum = kZwaveUnknown;
+            if (!maximum || !ordered) capability.maximum = kZwaveUnknown;
+            if (!step) capability.step = kZwaveUnknown;
+            whole = minimum && maximum && step && ordered;
+            break;
+        }
         default:
             capability.property = ZwaveProperty::Unknown;
-            return true;
+            break;
     }
+    return wholeIf(placed && whole);
 }
 
 bool parseHello(const Text (&fields)[kKeyCount], ZwaveHelloRecord& hello) {
@@ -423,13 +469,14 @@ uint16_t zwaveCrc16(const char* data, size_t length) {
 }
 
 ZwaveParse parseZwaveRecord(const char* line, size_t length, size_t& offset,
-                            ZwaveRecord& record) {
+                            ZwaveRecord& record, size_t* startAt) {
     while (offset + kMarkerLength <= length &&
            memcmp(line + offset, kMarker, kMarkerLength) != 0) {
         ++offset;
     }
     if (offset + kMarkerLength > length) return ZwaveParse::NoMarker;
     const char* start = line + offset;
+    if (startAt != nullptr) *startAt = offset;
     size_t available = length - offset;
     if (available > kZwaveMaxRecordLength) available = kZwaveMaxRecordLength;
     // A cut record can have a good one inside its text, so after damage the
@@ -475,14 +522,11 @@ ZwaveParse parseZwaveRecord(const char* line, size_t length, size_t& offset,
             good = parseHello(fields, record.hello);
             break;
         case ZwaveRecordType::Device:
-            good = parseDevice(fields, record.device);
-            break;
+            return parseDevice(fields, record.device);
         case ZwaveRecordType::Capability:
-            good = parseCapability(fields, record.capability);
-            break;
+            return parseCapability(fields, record.capability);
         case ZwaveRecordType::State:
-            good = parseState(fields, record.state);
-            break;
+            return parseState(fields, record.state);
         case ZwaveRecordType::Removed:
             good = record.sequence != 0 &&
                    readNumber(fields[kNode], 1, kZwaveMaxNode,

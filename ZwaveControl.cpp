@@ -382,7 +382,15 @@ void ZwaveControl::request(const char* json, size_t length,
         }
         if (failure == ZwaveFailure::None &&
             storage_->waitingCount >= kMaxWaiting) {
-            failure = ZwaveFailure::Busy;
+            // A lock takes the place of the last one that isn't.
+            const uint8_t last = storage_->waiting[kMaxWaiting - 1];
+            if (command.property == ZwaveProperty::Lock &&
+                storage_->commands[last].property != ZwaveProperty::Lock) {
+                removeWaiting(kMaxWaiting - 1);
+                finish(last, ZwaveStatus::Failed, ZwaveFailure::Busy);
+            } else {
+                failure = ZwaveFailure::Busy;
+            }
         }
     }
     const uint8_t index = add(command);
@@ -391,11 +399,42 @@ void ZwaveControl::request(const char* json, size_t length,
     } else if (failure != ZwaveFailure::None) {
         finish(index, ZwaveStatus::Failed, failure);
     } else {
-        storage_->waiting[storage_->waitingCount++] = index;
+        addWaiting(index);
     }
 }
 
 // ---- Sending ----
+
+// A door should not wait behind a scene full of lights, least of all because
+// its command is dropped after ten seconds. Commands for the same device stay
+// in order.
+void ZwaveControl::addWaiting(uint8_t index) {
+    const Command& command = storage_->commands[index];
+    uint8_t position = storage_->waitingCount;
+    while (command.property == ZwaveProperty::Lock && position > 0) {
+        const Command& other =
+            storage_->commands[storage_->waiting[position - 1]];
+        if (other.property == ZwaveProperty::Lock ||
+            other.node == command.node) {
+            break;
+        }
+        --position;
+    }
+    memmove(storage_->waiting + position + 1, storage_->waiting + position,
+            storage_->waitingCount - position);
+    storage_->waiting[position] = index;
+    ++storage_->waitingCount;
+}
+
+bool ZwaveControl::lockWaiting() const {
+    return storage_ != nullptr && storage_->waitingCount > 0 &&
+           storage_->commands[storage_->waiting[0]].property ==
+               ZwaveProperty::Lock;
+}
+
+const char* ZwaveControl::activeRequestId() const {
+    return active_ == kNone ? nullptr : storage_->commands[active_].requestId;
+}
 
 void ZwaveControl::removeWaiting(uint8_t position) {
     --storage_->waitingCount;
@@ -418,6 +457,11 @@ bool ZwaveControl::lineExpired(uint32_t nowMs) const {
     return nowMs - firstSentMs_ >= kLineLifeMs;
 }
 
+// Every copy of the line was damaged, so the panel did nothing.
+bool ZwaveControl::surelyDamaged() const {
+    return damaged_ >= sends_ && !damageUnclear_;
+}
+
 void ZwaveControl::loop(uint32_t nowMs) {
     if (storage_ == nullptr) return;
     for (uint8_t position = 0; position < storage_->waitingCount;) {
@@ -437,13 +481,15 @@ void ZwaveControl::loop(uint32_t nowMs) {
         if (!resend_ && nowMs - lastSentMs_ >= kAckTimeoutMs) {
             if (sends_ < 2) {
                 resend_ = true;
+            } else if (surelyDamaged()) {
+                finish(active_, ZwaveStatus::Failed, ZwaveFailure::Damaged);
             } else {
                 awaitResult(nowMs);
             }
         }
         // An alarm command can hold the repeat up until it is too late.
         if (resend_ && lineExpired(nowMs)) {
-            if (damaged_ >= sends_) {
+            if (surelyDamaged()) {
                 finish(active_, ZwaveStatus::Failed, ZwaveFailure::Damaged);
             } else {
                 awaitResult(nowMs);
@@ -489,6 +535,7 @@ void ZwaveControl::sent(uint32_t nowMs) {
     lastSentMs_ = nowMs;
     if (active_ != kNone) {
         ++sends_;
+        sendDamaged_ = false;
         resend_ = false;
         return;
     }
@@ -497,6 +544,8 @@ void ZwaveControl::sent(uint32_t nowMs) {
     removeWaiting(0);
     sends_ = 1;
     damaged_ = 0;
+    sendDamaged_ = false;
+    damageUnclear_ = false;
     resend_ = false;
     firstSentMs_ = nowMs;
     Command& command = storage_->commands[active_];
@@ -565,7 +614,7 @@ void ZwaveControl::applyAck(const ZwaveReplyRecord& reply, uint32_t nowMs) {
         return;
     }
     if (reply.reason == ZwaveReason::Checksum) {
-        if (index == active_) applyDamaged(nowMs);
+        if (index == active_) applyDamaged();
         return;
     }
     if (reply.reason == ZwaveReason::Duplicate && index == active_ &&
@@ -573,20 +622,30 @@ void ZwaveControl::applyAck(const ZwaveReplyRecord& reply, uint32_t nowMs) {
         retryWithNewId();
         return;
     }
+    // Late for the repeat, and nothing was heard about the first one. A panel
+    // that remembers it repeats that answer, so this one has restarted since,
+    // and may have run it before.
+    if (reply.reason == ZwaveReason::Late && index == active_ &&
+        damaged_ + 1 < sends_) {
+        noAnswer(index);
+        return;
+    }
     finish(index, ZwaveStatus::Failed, failureFor(reply.reason));
 }
 
 // The panel did nothing with a damaged line, but it may have run the one sent
-// before it, whose ack was then lost. Only two damaged ones are a sure failure.
-void ZwaveControl::applyDamaged(uint32_t nowMs) {
-    ++damaged_;
-    if (sends_ < 2) {
-        resend_ = true;
-    } else if (damaged_ >= sends_) {
-        finish(active_, ZwaveStatus::Failed, ZwaveFailure::Damaged);
-    } else {
-        awaitResult(nowMs);
+// before it, whose ack was then lost. Without an id there is also no telling
+// which line an answer is about, so a second one for the same send counts for
+// nothing and makes the outcome unclear. The end comes after the usual wait:
+// an ack can still follow.
+void ZwaveControl::applyDamaged() {
+    if (sendDamaged_) {
+        damageUnclear_ = true;
+        return;
     }
+    sendDamaged_ = true;
+    ++damaged_;
+    if (sends_ < 2) resend_ = true;
 }
 
 // The id was still in use from before a bridge restart, so nothing was done.

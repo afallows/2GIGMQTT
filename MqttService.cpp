@@ -136,6 +136,14 @@ void MqttService::connectIfNeeded() {
     Serial.println(F("[mqtt] Connected."));
     if (everConnected_) ++reconnectCount_;
     everConnected_ = true;
+    // The retained device states are from before the bridge restarted or lost
+    // the panel. Say so first: together with "online" they would pass for
+    // current ones, such as a door that is no longer locked.
+    if (!bridge_.zwave().available()) {
+        ZwavePublisher::Message message;
+        zwavePublisher_.makeStatus(bridge_.zwave(), message);
+        publishRetained(message.topic, message.payload);
+    }
     client_.publish(availabilityTopic_.c_str(), "online", true);
     // MQTT commands are intentionally transient. Remove a stale retained
     // command before subscribing; publishBaudState() will replace it with the
@@ -611,7 +619,7 @@ bool MqttService::publishManifest() {
     const char* controls = bridge_.listenOnly() ? "false" : "true";
     payload += F("\",\"listen_only\":");
     payload += bridge_.listenOnly() ? F("true") : F("false");
-    payload += F(",\"max_zones\":74,\"capabilities\":{\"zone_inventory\":true,\"zone_battery\":true,\"observed_users\":true,\"uart_baud_control\":true");
+    payload += F(",\"max_zones\":74,\"capabilities\":{\"zone_inventory\":true,\"zone_battery\":true,\"observed_users\":true,\"uart_baud_control\":true,\"zwave\":true");
     for (const char* capability :
          {"alarm_control", "zone_bypass", "zone_trouble", "panel_security",
           "alarm_memory", "sounder_volume_control", "zone_chime_control"}) {

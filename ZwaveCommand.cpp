@@ -123,14 +123,16 @@ ZwaveCheck buildZwaveSet(const ZwaveDevices& devices, uint32_t nowMs,
     if (device == nullptr) return ZwaveCheck::Node;
     if (!device->info.controllable) return ZwaveCheck::Control;
     if (!canSet(device->info.kind, property)) return ZwaveCheck::Property;
-    if (device->info.channels >= 2) {
-        // Channel 0 would leave it to the device which relays move.
-        if (channel == 0) return ZwaveCheck::Property;
-        if (devices.findValue(node, channel, property) == nullptr) {
+    const bool relay =
+        property == ZwaveProperty::On || property == ZwaveProperty::Level;
+    if (channel != 0) {
+        if (device->info.channels < 2 ||
+            devices.findValue(node, channel, property) == nullptr) {
             return ZwaveCheck::Node;
         }
-    } else if (channel != 0) {
-        return ZwaveCheck::Node;
+    } else if (relay && device->info.channels >= 2) {
+        // Channel 0 would leave it to the device which relays move.
+        return ZwaveCheck::Property;
     }
     const ZwaveCheck valueCheck =
         checkValue(devices, node, channel, property, value);

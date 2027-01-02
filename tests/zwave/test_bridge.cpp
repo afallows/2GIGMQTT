@@ -284,6 +284,135 @@ static void testUnlockText() {
     CHECK(rig.count("zwb_") == 0);
 }
 
+// Another line that lost its line end may not be lost with the record.
+static void testGluedText() {
+    Rig rig;
+    rig.start();
+    const string good = simRecord("t=st n=5 c=0 p=on val=1 src=rep");
+    const string prefix = "[0:04:25.15]                 zwb:  ";
+    const string live = "[0:04:25.16] sensors_handle_345MHz_sensor:  Zone 2 ";
+    const auto say = [&rig](const string& line) {
+        rig.panel.say(hostMillis, line);
+        rig.run(50);
+    };
+    const auto open = [&rig] { return rig.state.zone(2).open; };
+    const uint32_t unknown = rig.state.unknownLineCount();
+    const uint32_t received = rig.state.receivedLineCount();
+    say(good);
+    say(prefix + good);
+    CHECK(rig.state.unknownLineCount() == unknown);
+    CHECK(rig.state.receivedLineCount() == received + 2);
+
+    say(good + "Zone 02  Exit  00123456  0000000D  OPEN  (RCVR)");
+    CHECK(open());
+    say(live + "RESTORED  " + good);
+    CHECK(!open());
+    say(good + live + "OPENED  " + good);
+    CHECK(open());
+    say(good + "  02  Exit/Entry #1   0    0   00123456  0000010D");
+    CHECK(!open());
+    // Inside a damaged one.
+    say("ZWB1 t=st n=5 c=0 p=on" + live + "OPENED val=1 src=rep *9D95");
+    CHECK(open());
+    say("ZWB1 t=dev n=5 k=swiZone 02  Exit  00123456  0000000D  CLOSED  (RCVR)");
+    CHECK(!open());
+    say("ZWB1 t=st n=5 c=0" + good + live + "OPENED");
+    CHECK(open());
+    CHECK(rig.state.unknownLineCount() == unknown);
+
+    size_t before = rig.sent.size();
+    say("ZWB1 t=st n=5 c=0 ALARM_MEMORY_UPDATED val=1 *9D95");
+    rig.run(12000);  // Another poll may be due before it.
+    CHECK(rig.count("alarm_memory", before) == 1);
+
+    // The lock message, good record or not, starts the unlock over.
+    for (const string& record :
+         {good, string("ZWB1 t=st n=5 c=0 p=on val=1 src=rep *0000")}) {
+        CHECK(rig.runUntil([&rig] { return rig.bridge.zwave().available(); },
+                           120000));
+        before = rig.sent.size();
+        rig.panel.locked = true;
+        say(record + "debug is now locked");
+        CHECK(rig.runUntil(
+            [&rig, before] { return rig.count("unlock ", before) == 1; },
+            60000));
+    }
+}
+
+static void testGluedUnlock() {
+    for (const bool damaged : {true, false}) {
+        Rig rig;
+        rig.answersUnlock = false;
+        rig.begin();
+        CHECK(rig.runUntil([&rig] { return rig.count("unlock ") == 1; },
+                           60000));
+        const string record = simRecord("t=st n=5 c=0 p=on val=1 src=rep");
+        const std::vector<string> lines =
+            damaged ? std::vector<string>{
+                          "ZWB1 t=st n=5 c=0 debug is unlocked",
+                          "ZWB1 t=st n=5 c=0 debug_lock_state 2",
+                          "ZWB1 t=st" + record + "debug is unlocked",
+                          // Its marker is gone.
+                          "B1 t=st n=9 c=0 p=lock val=unlocked src=rep *D01C"}
+                    : std::vector<string>{record + "debug is unlocked"};
+        bool unlocked = false;
+        for (size_t index = 0; index < 400; ++index) {
+            rig.panel.say(hostMillis, lines[index % lines.size()]);
+            rig.run(50);
+            unlocked |= rig.bridge.debugUnlockState() == "unlocked";
+        }
+        CHECK(unlocked != damaged);
+    }
+}
+
+// After a restart the old retained states look current as soon as the bridge is
+// online, unless the status says otherwise first.
+static void testRestartStatus() {
+    std::map<string, string> retained;
+    std::map<string, string> flash;
+    {
+        Rig rig;
+        rig.start();
+        retained = hostBroker.retained;
+        flash = hostFlash;
+    }
+    for (const bool known : {true, false}) {
+        Rig rig;
+        rig.panel.stock = !known;
+        if (known) {
+            hostBroker.retained = retained;
+            hostFlash = flash;
+        }
+        rig.begin();
+        rig.run(20000);
+        size_t status = 0;
+        size_t online = 0;
+        for (size_t index = hostBroker.log.size(); index-- > 0;) {
+            const HostBroker::Message& entry = hostBroker.log[index];
+            if (entry.topic == "base/test/zwave/status") {
+                CHECK(has(entry.payload, "\"available\":false") &&
+                      entry.retained);
+                CHECK(has(entry.payload, known ? "[5,6,9,14,20,30]" : "[]"));
+                status = index;
+            } else if (has(entry.topic, "/zwave/")) {
+                CHECK(entry.topic == "base/test/zwave/set");
+            }
+            if (entry.payload == "online") online = index;
+        }
+        CHECK(status < online);
+        CHECK(has(rig.topic("manifest"), "\"zwave\":true"));
+    }
+    // A short break of the connection alone is no reason.
+    Rig rig;
+    rig.start();
+    const size_t before = hostBroker.log.size();
+    hostBroker.connected = false;
+    rig.run(20000);
+    for (size_t index = before; index < hostBroker.log.size(); ++index) {
+        CHECK(!has(hostBroker.log[index].payload, "\"available\":false"));
+    }
+}
+
 static void testAlarmFirst() {
     Rig rig;
     rig.start();
@@ -356,13 +485,57 @@ static void testPollsUnderLoad() {
     rig.panel.pageLength = 1;  // A page for each device.
     rig.start();
     const size_t before = rig.sent.size();
-    // Someone drags a slider for five minutes.
-    for (int index = 0; index < 600; ++index) {
+    // Someone drags a slider for half an hour, and doors are locked meanwhile.
+    for (int index = 0; index < 3600; ++index) {
         rig.light(index, index % 2 == 0 ? "true" : "false");
+        if (index % 37 == 0) {
+            rig.message("zwave/set",
+                        "{\"node\":9,\"property\":\"lock\",\"value\":"
+                        "\"locked\",\"request_id\":\"Door\"}");
+        }
+        if (index % 500 == 250) {
+            const size_t from = rig.sent.size();
+            const char* poll = index % 1000 == 250 ? "alarm_memory"
+                                                   : "trouble_memory";
+            rig.panel.say(hostMillis, index % 1000 == 250
+                                          ? "ALARM_MEMORY_UPDATED"
+                                          : "TROUBLE_MEMORY_UPDATED");
+            CHECK(rig.runUntil(
+                [&rig, poll, from] { return rig.count(poll, from) == 1; },
+                20000));
+        }
         rig.run(500);
     }
-    CHECK(rig.longestGap("zones", before) < 80000);
-    rig.run(40000);
+    const struct {
+        const char* poll;
+        uint32_t longest;  // Twice the interval, or a minute more.
+    } polls[] = {{"zones", 60000}, {"trouble_memory", 60000},
+                 {"panel_status", 120000}, {"sounder_status", 360000},
+                 {"alarm_memory", 360000}};
+    for (const auto& entry : polls) {
+        CHECK(rig.longestGap(entry.poll, before) < entry.longest + 30000);
+    }
+    int doors = 0;
+    for (const HostBroker::Message& entry : hostBroker.log) {
+        if (!has(entry.payload, "\"Door\"")) continue;
+        CHECK(!has(entry.payload, "failed"));
+        doors += has(entry.payload, "\"done\"");
+    }
+    // A late poll right after the five-minute check of the debug unlock can
+    // take longer than a lock command lives.
+    CHECK(doors >= 95);
+
+    // Without that load a scene goes out at once.
+    rig.run(120000);
+    for (int round = 0; round < 4; ++round) {
+        const size_t from = rig.sent.size();
+        const uint32_t asked = hostMillis;
+        for (int index = 0; index < 20; ++index) rig.light(index);
+        CHECK(rig.runUntil(
+            [&rig, from] { return rig.count("zwb_set", from) == 20; }, 60000));
+        CHECK(hostMillis - asked < 35000);
+        rig.run(37000);
+    }
 }
 
 static void testRelock() {
@@ -492,7 +665,9 @@ int main() {
         void (*run)();
     } tests[] = {
         {"start", testStart}, {"stock panel", testStock},
-        {"unlock text", testUnlockText}, {"alarm first", testAlarmFirst},
+        {"unlock text", testUnlockText}, {"glued text", testGluedText},
+        {"glued unlock", testGluedUnlock},
+        {"restart status", testRestartStatus}, {"alarm first", testAlarmFirst},
         {"alarm in list", testAlarmInList},
         {"polls under load", testPollsUnderLoad}, {"re-lock", testRelock},
         {"telnet", testTelnet}, {"passthrough", testPassthrough},

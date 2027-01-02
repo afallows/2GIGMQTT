@@ -116,6 +116,9 @@ class ZwaveDevices {
     // All devices have been read since the last panel start.
     bool listKnown() const { return listKnown_; }
     uint32_t listCount() const { return lists_; }
+    // Lists in a row, up to now, in which nothing was missing. A device that
+    // is not in the table after two of them is not on the panel.
+    uint8_t completeListsInRow() const { return completeLists_; }
     uint32_t incompleteListCount() const { return incompleteLists_; }
     uint32_t lostPushCount() const { return lostPushes_; }
     // The panel's uptime in seconds. False without a recent hello or end.
@@ -172,6 +175,7 @@ class ZwaveDevices {
     uint8_t requestNode_ = 0;
     uint8_t page_ = 0;  // First node of the page being read; 0 = no list.
     uint8_t automaticLists_ = 0;
+    uint8_t completeLists_ = 0;
     bool sequenceKnown_ = false;
     bool helloWanted_ = false;
     bool helloMissed_ = false;
@@ -205,7 +209,7 @@ class ZwaveDevices {
     void finishGet(bool complete);
     void finishList();
     void abandonList();
-    void repeatList();
+    bool repeatList();
     void checkListKnown();
     bool findGaps(uint16_t expected, bool request);
     void clearMissed();

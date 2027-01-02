@@ -141,6 +141,10 @@ class PanelBridge {
     uint32_t nextSounderStatusPollAt_ = 0;
     uint32_t nextPanelStatusPollAt_ = 0;
     uint32_t nextAlarmMemoryPollAt_ = 0;
+    // The panel has announced a change, so these are wanted now.
+    bool troubleMemoryChanged_ = false;
+    bool alarmMemoryChanged_ = false;
+    uint32_t lastPollAt_ = 0;
     struct ProtectedCommand {
         String action;
         String command;
@@ -190,6 +194,7 @@ class PanelBridge {
     void processPanelInput();
     void processPanelByte(uint8_t value);
     void inspectPanelLine(const String& line);
+    void inspectPanelText(const String& text, bool mayUnlock);
     void processUnlock();
     void processUnlockSupervisor();
     void processAlarmControl();
@@ -206,6 +211,7 @@ class PanelBridge {
     void processMonitorPolling();
     void processZwave();
     bool monitorPollDue() const;
+    bool monitorPollLate() const;
     static uint32_t calculateUnlockCode(uint32_t serialNumber, uint8_t day,
                                         uint8_t month, uint16_t year);
 

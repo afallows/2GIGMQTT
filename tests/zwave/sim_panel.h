@@ -83,7 +83,11 @@ class SimPanel {
     std::string refusal;  // Answer every zwb_set with this reason.
     uint32_t resultDelayMs = 300;
 
+    bool answerDamageTwice = false;
+    uint32_t lateMs = 0;  // Its clock in hello and end is this far behind.
+
     int operated = 0;  // How often a device was really switched.
+    std::map<std::string, int> ran;  // The same by command id.
     std::vector<std::string> received;
     std::vector<int> polled;
 
@@ -144,7 +148,7 @@ class SimPanel {
     void hello(uint32_t at) {
         say(at, simRecord("t=hello v=1 build=20010 boot=" +
                           std::to_string(boot) + " up=" +
-                          std::to_string(uptime(at)) +
+                          std::to_string(uptime(at) - lateMs / 1000) +
                           " set=" + (control ? "1" : "0") +
                           " dev=" + std::to_string(devices.size())));
     }
@@ -225,7 +229,7 @@ class SimPanel {
             simRecord("t=end of=" + of + " cnt=" + std::to_string(count) +
                       " next=" + std::to_string(nextNode) +
                       " boot=" + std::to_string(boot) +
-                      " up=" + std::to_string(uptime(at)) +
+                      " up=" + std::to_string(uptime(at) - lateMs / 1000) +
                       " push=" + (push_ ? "1" : "0") +
                       " lq=" + std::to_string(sequence_)));
     }
@@ -263,6 +267,9 @@ class SimPanel {
             line.substr(star + 2) != checksum) {
             if (damageCommands > 0) --damageCommands;
             say(at, simRecord("t=ack id=0 r=no e=crc"));
+            if (answerDamageTwice) {
+                say(at + 20, simRecord("t=ack id=0 r=no e=crc"));
+            }
             return;
         }
         for (const Recent& recent : recent_) {
@@ -282,7 +289,7 @@ class SimPanel {
         if (refuseIds > 0) {
             --refuseIds;
             answers.push_back(no + "dup");
-        } else if (uptime(now) > expiry) {
+        } else if (uptime(now) > expiry || expiry > uptime(now) + 60) {
             answers.push_back(no + "late");
         } else if (!refusal.empty()) {
             answers.push_back(no + refusal);
@@ -291,6 +298,7 @@ class SimPanel {
         }
         reply(answers[0], at);
         if (answers[0].find("r=ok") == std::string::npos || neverAct) return;
+        if (resultWord == "ok") ++ran[id];
         const std::string result = "t=res id=" + id + " r=" + resultWord;
         answers.push_back(result);
         const uint32_t done = at + resultDelayMs;

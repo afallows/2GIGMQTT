@@ -48,7 +48,7 @@ void OtaService::setNetworkReady(bool ready) {
         return;
     }
     networkReady_ = true;
-    nextStartAttemptAt_ = 0;
+    nextStartAttemptAt_ = millis();
     startIfPossible();
 }
 

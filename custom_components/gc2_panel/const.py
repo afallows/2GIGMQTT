@@ -14,6 +14,7 @@ ZWAVE_COMMAND_TIMEOUT = 75
 PLATFORMS = (
     Platform.ALARM_CONTROL_PANEL,
     Platform.BINARY_SENSOR,
+    Platform.BUTTON,
     Platform.CLIMATE,
     Platform.EVENT,
     Platform.LIGHT,

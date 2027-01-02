@@ -174,6 +174,32 @@ def test_contact_waits_while_its_zone_is_unknown() -> None:
         assert not zwave.is_entity_gone(contact)
 
 
+def test_one_ping_for_each_device_that_listens() -> None:
+    nodes = [5, 7, 9, 14, 15, 16, 20]
+    zwave = build(
+        ("zwave/status", status(nodes)),
+        ("zwave/005/config", config(5, "switch")),
+        ("zwave/007/config", config(7, "other")),
+        ("zwave/009/config", config(9, "lock")),
+        ("zwave/009/state", values(lock="locked", bat=80)),
+        ("zwave/014/config", config(14, "sensor")),
+        ("zwave/014/state", values(open=True, bat=None)),
+        ("zwave/015/config", config(15, "sensor")),
+        ("zwave/015/state", values(open=True)),
+        # Nothing known about its battery yet.
+        ("zwave/016/config", config(16, "sensor")),
+        ("zwave/020/config", config(20, "switch", channels=2)),
+        ("zwave/021/config", config(21, "switch")),
+    ).zwave
+    pings = zwave.ping_keys()
+    assert {key.node for key in pings} == {5, 7, 9, 15, 20}
+    assert len(pings) == 5
+    assert not zwave.is_entity_gone(Key(20, "switch", ping=True))
+    assert not zwave.is_entity_gone(Key(16, "sensor", ping=True))
+    assert zwave.is_entity_gone(Key(14, "sensor", ping=True))
+    assert not zwave.is_entity_gone(Key(9, "lock", ping=True))
+
+
 def test_unknown_kind_is_treated_as_other() -> None:
     zwave = build(
         ("zwave/status", status([7])), ("zwave/007/config", config(7, "siren"))
@@ -254,7 +280,8 @@ def test_empty_messages_clear_a_node() -> None:
 def test_unique_ids_ignore_names_and_read_back() -> None:
     bridge = "gc2_bridge_aabbccddeeff"
     for key in (
-        Key(5, "switch"), Key(20, "switch", 2), Key(9, "lock", 0, True)
+        Key(5, "switch"), Key(20, "switch", 2), Key(9, "lock", 0, True),
+        Key(9, "lock", ping=True),
     ):
         assert MODELS.parse_zwave_unique_id(bridge, key.unique_id(bridge)) == key
         assert MODELS.parse_zwave_unique_id("other", key.unique_id(bridge)) is None

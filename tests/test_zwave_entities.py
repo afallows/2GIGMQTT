@@ -155,11 +155,13 @@ async def bridge(hass, mqtt_mock) -> Bridge:
     return instance
 
 
-def zwave_entities(hass) -> set[str]:
+def zwave_entities(hass, *, pings: bool = False) -> set[str]:
+    """Return the Z-Wave entities, or only their ping buttons."""
     return {
         entity.unique_id.removeprefix(f"{ZWAVE_ID}_")
         for entity in er.async_get(hass).entities.values()
         if entity.unique_id.startswith(ZWAVE_ID)
+        and entity.unique_id.endswith("_ping") == pings
     }
 
 
@@ -456,6 +458,114 @@ async def test_lost_broker_stops_commands_and_states(hass, bridge) -> None:
     async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
     await hass.async_block_till_done()
     assert bridge.state("lock.device_9") == "unavailable"
+
+
+async def press(hass, entity_id) -> None:
+    await hass.services.async_call(
+        "button", "press", {ATTR_ENTITY_ID: entity_id}, blocking=True
+    )
+
+
+async def test_ping_an_offline_device(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", {"name": "Porch Light"}, on=False)
+    await bridge.send("zwave/005/availability", "offline")
+    assert bridge.state("switch.porch_light") == "unavailable"
+    state = hass.states.get("button.porch_light_ping")
+    assert state.state == "unknown"
+    assert state.attributes["friendly_name"] == "Porch Light Ping"
+    entity = er.async_get(hass).async_get("button.porch_light_ping")
+    assert entity.entity_category == "diagnostic"
+    assert entity.device_id == zwave_device(hass, 5, "switch").id
+
+    await press(hass, "button.porch_light_ping")
+    [call] = bridge.mqtt.async_publish.call_args_list
+    assert call.args[:4] == (f"{ROOT}/zwave/ping", '{"node":5}', 0, False)
+    assert bridge.state("switch.porch_light") == "unavailable"
+
+    # A device the panel can only show can still be asked.
+    await bridge.config(5, "switch", name="Porch Light", controllable=False)
+    assert bridge.state("button.porch_light_ping") != "unavailable"
+
+
+async def test_ping_needs_the_bridge_and_control(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+
+    def usable() -> bool:
+        return bridge.state("button.device_5_ping") != "unavailable"
+
+    assert usable()
+    await bridge.status([5], control=False)
+    assert not usable()
+    await bridge.status([5], available=False)
+    assert not usable()
+    await bridge.status([5])
+    assert usable()
+    await bridge.send("manifest", {"capabilities": {}})
+    assert not usable()
+    await bridge.send("manifest", MANIFEST)
+    await bridge.send("availability", "offline")
+    assert not usable()
+    await bridge.send("availability", "online")
+    assert usable()
+
+    bridge.mqtt.connected = False
+    async_dispatcher_send(hass, mqtt.MQTT_CONNECTION_STATE, False)
+    with pytest.raises(HomeAssistantError, match="nothing was sent"):
+        await press(hass, "button.device_5_ping")
+    assert bridge.mqtt.async_publish.call_count == 0
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=31))
+    await hass.async_block_till_done()
+    assert not usable()
+
+
+async def test_no_ping_for_battery_sensors(hass, bridge) -> None:
+    def pings() -> set[str]:
+        return zwave_entities(hass, pings=True)
+
+    await bridge.status([9, 14, 15])
+    await bridge.device(9, "lock", lock="locked", bat=80)
+    # The config alone does not tell whether there is a battery.
+    await bridge.config(14, "sensor")
+    assert pings() == {"009_lock_0_ping"}
+    await bridge.values(14, open=True, bat=None)
+    await bridge.device(15, "sensor", open=True)
+    assert pings() == {"009_lock_0_ping", "015_sensor_0_ping"}
+
+    # The battery value of the other one comes later, and then goes missing.
+    await bridge.values(15, open=True, bat=70)
+    assert pings() == {"009_lock_0_ping"}
+    assert hass.states.get("button.device_15_ping") is None
+    assert bridge.state("binary_sensor.device_15") == "on"
+    await bridge.values(15, open=False)
+    assert pings() == {"009_lock_0_ping"}
+    await bridge.reload()
+    await bridge.device(15, "sensor", open=False)
+    await bridge.status([9, 14, 15])
+    assert pings() == {"009_lock_0_ping"}
+
+
+async def test_one_ping_per_node_that_follows_it(hass, bridge) -> None:
+    def pings() -> set[str]:
+        return zwave_entities(hass, pings=True)
+
+    await bridge.status([7, 20])
+    await bridge.device(20, "switch", {"channels": 2})
+    await bridge.device(7, "other")
+    assert pings() == {"007_other_0_ping", "020_switch_0_ping"}
+    await bridge.config(20, "switch", controllable=False)
+    assert pings() == {"007_other_0_ping", "020_switch_0_ping"}
+
+    await bridge.status([7], available=False)
+    assert pings() == {"007_other_0_ping", "020_switch_0_ping"}
+    await bridge.status([7])
+    assert pings() == {"007_other_0_ping"}
+    assert zwave_device(hass, 20, "switch") is None
+    await bridge.status([7, 20])
+    assert bridge.state("button.device_20_ping") == "unknown"
+    await bridge.config(20, "dimmer")
+    assert pings() == {"007_other_0_ping", "020_dimmer_0_ping"}
 
 
 async def test_battery_and_contact(hass, bridge) -> None:

@@ -95,9 +95,7 @@ async def async_setup_entry(
 
     add_new_users()
     entry.async_on_unload(coordinator.async_add_listener(add_new_users))
-    async_add_zwave_entities(
-        entry, async_add_entities, {"battery": Gc2ZwaveBattery}, battery=True
-    )
+    async_add_zwave_entities(entry, async_add_entities, {"battery": Gc2ZwaveBattery})
 
 
 class Gc2ValueSensor(Gc2Entity, SensorEntity):

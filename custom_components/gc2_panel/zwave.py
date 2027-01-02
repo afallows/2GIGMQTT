@@ -31,13 +31,11 @@ def async_add_zwave_entities(
     entry: ConfigEntry[Gc2Coordinator],
     async_add_entities: AddConfigEntryEntitiesCallback,
     factories: dict[str, Callable[[Gc2Coordinator, ZwaveEntityKey], Entity]],
-    *,
-    battery: bool = False,
 ) -> None:
     """Add a platform's Z-Wave entities, now and whenever one appears.
 
-    `factories` maps a device kind to its entity; with `battery` the single
-    entry `battery` makes the battery entity of every kind.
+    `factories` maps a device kind to its main entity, and `battery` and `ping`
+    to those entities of every kind.
     """
     coordinator = entry.runtime_data
 
@@ -56,16 +54,16 @@ def async_add_zwave_entities(
             )
         }
         for key in sorted(
-            zwave.entity_keys() | existing,
+            zwave.entity_keys() | zwave.ping_keys() | existing,
             key=lambda item: (item.node, item.channel),
         ):
-            factory = factories.get("battery" if key.battery else key.kind)
+            factory = factories.get(key.role)
             unique_id = key.unique_id(coordinator.device_id)
             if (
                 factory is None
-                or key.battery != battery
                 or unique_id in coordinator.zwave_entities
                 or _is_shrunken_relay_device(registry, entry, key)
+                or _has_lost_its_battery_value(registry, coordinator, key)
             ):
                 continue
             coordinator.zwave_entities.add(unique_id)
@@ -96,7 +94,7 @@ def _is_shrunken_relay_device(
     The panel reports one channel until it has read the device completely, so
     a whole-device entity would only be there for a moment.
     """
-    if key.battery or key.channel or key.kind not in ZWAVE_RELAY_KINDS:
+    if key.role != key.kind or key.channel or key.kind not in ZWAVE_RELAY_KINDS:
         return False
     bridge_id = entry.runtime_data.device_id
     return any(
@@ -104,6 +102,21 @@ def _is_shrunken_relay_device(
         and (known.node, known.kind) == (key.node, key.kind)
         and known.channel > 0
         for entity in er.async_entries_for_config_entry(registry, entry.entry_id)
+    )
+
+
+def _has_lost_its_battery_value(
+    registry: er.EntityRegistry, coordinator: Gc2Coordinator, key: ZwaveEntityKey
+) -> bool:
+    """Whether a sensor to ping is known to have a battery after all."""
+    if not key.ping or key.kind != "sensor":
+        return False
+    battery = ZwaveEntityKey(key.node, key.kind, battery=True)
+    return (
+        registry.async_get_entity_id(
+            Platform.SENSOR, DOMAIN, battery.unique_id(coordinator.device_id)
+        )
+        is not None
     )
 
 
@@ -129,6 +142,7 @@ def async_track_zwave_registry(
             zwave.supported,
             zwave.status,
             dict(zwave.configs),
+            {node for node in zwave.configs if zwave.sleeps(node)},
         )
         if current == seen:
             return
@@ -204,7 +218,9 @@ class Gc2ZwaveEntity(Gc2Entity):
         self.key = key
         self._attr_unique_id = key.unique_id(coordinator.device_id)
         # The main entity carries the device's own name; relays are numbered.
-        self._attr_name = str(key.channel) if key.channel else None
+        # The name of a ping comes from the translations.
+        if not key.ping:
+            self._attr_name = str(key.channel) if key.channel else None
 
     async def async_added_to_hass(self) -> None:
         """Show the device as reached through the bridge.

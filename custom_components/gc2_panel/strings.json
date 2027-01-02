@@ -26,6 +26,11 @@
     }
   },
   "entity": {
+    "button": {
+      "zwave_ping": {
+        "name": "Ping"
+      }
+    },
     "climate": {
       "zwave_thermostat": {
         "state_attributes": {

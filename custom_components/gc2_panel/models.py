@@ -233,11 +233,20 @@ class ZwaveEntityKey:
     kind: str
     channel: int = 0
     battery: bool = False
+    ping: bool = False
+
+    @property
+    def role(self) -> str:
+        """Return `battery`, `ping`, or the kind for a main entity."""
+        if self.battery:
+            return "battery"
+        return "ping" if self.ping else self.kind
 
     def unique_id(self, bridge_id: str) -> str:
         """Return the entity's unique id, which a rename never changes."""
         base = zwave_device_identifier(bridge_id, self.node, self.kind)
-        return f"{base}_{self.channel}{'_battery' if self.battery else ''}"
+        suffix = "" if self.role == self.kind else f"_{self.role}"
+        return f"{base}_{self.channel}{suffix}"
 
 
 def zwave_device_identifier(bridge_id: str, node: int, kind: str) -> str:
@@ -248,12 +257,17 @@ def zwave_device_identifier(bridge_id: str, node: int, kind: str) -> str:
 def parse_zwave_unique_id(bridge_id: str, unique_id: str) -> ZwaveEntityKey | None:
     """Return the key behind a unique id of this bridge's Z-Wave entities."""
     match = re.fullmatch(
-        rf"{re.escape(bridge_id)}_zwave_(\d{{3}})_([a-z]+)_(\d+)(_battery)?", unique_id
+        rf"{re.escape(bridge_id)}_zwave_(\d{{3}})_([a-z]+)_(\d+)(_battery|_ping)?",
+        unique_id,
     )
     if match is None:
         return None
     return ZwaveEntityKey(
-        int(match[1]), match[2], int(match[3]), match[4] is not None
+        int(match[1]),
+        match[2],
+        int(match[3]),
+        battery=match[4] == "_battery",
+        ping=match[4] == "_ping",
     )
 
 
@@ -357,7 +371,15 @@ class ZwaveSnapshot:
         """Whether the current config still describes this entity."""
         if not self.has_node(key.node) or self.kind(key.node) != key.kind:
             return False
-        return key.battery or key in self._main_keys(key.node)
+        return key.role != key.kind or key in self._main_keys(key.node)
+
+    def has_battery(self, node: int) -> bool:
+        """Whether the device has reported a battery, known or not."""
+        return "bat" in self.states.get((node, 0), {})
+
+    def sleeps(self, node: int) -> bool:
+        """Whether a device only listens when it wakes up by itself."""
+        return self.kind(node) == "sensor" and self.has_battery(node)
 
     def undecided_keys(self) -> set[ZwaveEntityKey]:
         """Return contacts of which the panel does not know the zone yet.
@@ -382,9 +404,24 @@ class ZwaveSnapshot:
             if not self.has_node(node):
                 continue
             keys |= self._main_keys(node)
-            if "bat" in self.states.get((node, 0), {}):
+            if self.has_battery(node):
                 keys.add(ZwaveEntityKey(node, self.kind(node) or "other", 0, True))
         return keys - self.undecided_keys()
+
+    def ping_keys(self) -> set[ZwaveEntityKey]:
+        """Return the devices that can be pinged, one key for each.
+
+        A sensor has to wait for its first values: until then nobody knows
+        whether it runs on a battery.
+        """
+        return {
+            ZwaveEntityKey(node, self.kind(node) or "other", ping=True)
+            for node in self.configs
+            if self.supported
+            and self.has_node(node)
+            and not self.sleeps(node)
+            and (self.kind(node) != "sensor" or (node, 0) in self.states)
+        }
 
     def is_device_gone(self, node: int, kind: str) -> bool:
         """Whether a complete list shows that this device no longer exists.
@@ -401,14 +438,17 @@ class ZwaveSnapshot:
         """Whether an entity must be removed, rather than be unavailable.
 
         Apart from its device, that is the whole-device entity of what turned
-        out to be a multi-relay device, and a contact now linked to a zone. A
-        relay that is missing may come back: a device the panel has not fully
+        out to be a multi-relay device, a contact now linked to a zone, and the
+        ping of a sensor that turned out to have a battery. A relay that is
+        missing may come back: a device the panel has not fully
         read counts as one channel.
         """
         if self.is_device_gone(key.node, key.kind):
             return True
         if not self.available or key.node not in self.configs or key.battery:
             return False
+        if key.ping:
+            return self.sleeps(key.node)
         return key.channel == 0 and key not in self._main_keys(key.node)
 
     def apply_message(self, suffix: str, payload: str) -> bool:

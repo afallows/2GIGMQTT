@@ -13,8 +13,7 @@
 
 namespace {
 template <size_t N>
-constexpr int countKnocks(const uint8_t (&bytes)[N]) {
-    KnockDetector detector;
+constexpr int countFrames(FrameDetector detector, const uint8_t (&bytes)[N]) {
     int count = 0;
     for (const uint8_t value : bytes) count += detector.feed(value) ? 1 : 0;
     return count;
@@ -29,11 +28,20 @@ constexpr uint8_t kAfterNoise[] = {'a',  '\r', 0x7E, 0x01, 0x7E, 0x01, 0x00,
                                    0x01, 0xF1, 0xE1, 0x7E};
 constexpr uint8_t kBadCrc[] = {0x7E, 0x01, 0x00, 0x01, 0xF1, 0xE0, 0x7E};
 constexpr uint8_t kResetFrame[] = {0x7E, 0x01, 0x00, 0x0B, 0xAB, 0x4E, 0x7E};
-static_assert(countKnocks(kTwoKnocks) == 2);
-static_assert(countKnocks(kSharedFlag) == 2);
-static_assert(countKnocks(kAfterNoise) == 1);
-static_assert(countKnocks(kBadCrc) == 0);
-static_assert(countKnocks(kResetFrame) == 0);
+constexpr uint8_t kTwoResets[] = {0x7E, 0x01, 0x00, 0x0B, 0xAB, 0x4E, 0x7E,
+                                  0x7E, 0x01, 0x00, 0x0B, 0xAB, 0x4E, 0x7E};
+// A reset frame carried as data inside another frame has its flags escaped.
+constexpr uint8_t kEscapedReset[] = {0x7E, 0x0A, 0x7D, 0x5E, 0x01, 0x00, 0x0B,
+                                     0xAB, 0x4E, 0x7D, 0x5E, 0x00, 0x7E};
+static_assert(countFrames(makeKnockDetector(), kTwoKnocks) == 2);
+static_assert(countFrames(makeKnockDetector(), kSharedFlag) == 2);
+static_assert(countFrames(makeKnockDetector(), kAfterNoise) == 1);
+static_assert(countFrames(makeKnockDetector(), kBadCrc) == 0);
+static_assert(countFrames(makeKnockDetector(), kResetFrame) == 0);
+static_assert(countFrames(makeResetDetector(), kResetFrame) == 1);
+static_assert(countFrames(makeResetDetector(), kTwoResets) == 2);
+static_assert(countFrames(makeResetDetector(), kTwoKnocks) == 0);
+static_assert(countFrames(makeResetDetector(), kEscapedReset) == 0);
 }  // namespace
 
 bool UsbPassthrough::hostConnected() { return tud_ready(); }
@@ -69,21 +77,41 @@ void UsbPassthrough::begin() {
     toHostCount_ = 0;
     toHostSent_ = 0;
     lastHostByteAt_ = millis();
+    panelAnswered_ = false;
+    resetSent_ = false;
+    hostPortOpen_ = false;
 }
 
 bool UsbPassthrough::loop() {
     followHostLine();
+    trackHostPort();
     const bool sent = pumpHostToPanel();
     const bool received = pumpPanelToHost();
 
     // There is deliberately no automatic exit: returning to bridge mode during
     // an update could leave the panel unable to start.
-    if (txAttached_ && !updaterSession_ &&
-        millis() - lastHostByteAt_ >=
-            AppConfig::kPassthroughTxReleaseMs) {
-        releaseTx();
-    }
+    if (txAttached_ && txReleaseDue()) releaseTx();
     return sent || received;
+}
+
+// The panel's 345 MHz receiver shares the TX line, and a panel that starts while
+// the line is driven does not find it. So TX is let go as soon as that is safe.
+// It is never let go in the middle of an update: every hand-over can put a stray
+// byte on the line, and an update may be silent for minutes while the operator
+// works, so silence alone does not mean it is over.
+bool UsbPassthrough::txReleaseDue() const {
+    const uint32_t quiet = millis() - lastHostByteAt_;
+    if (resetSent_) return quiet >= AppConfig::kPassthroughResetReleaseMs;
+    if (updaterSession_ && panelAnswered_) return false;
+    return quiet >= AppConfig::kPassthroughTxReleaseMs;
+}
+
+void UsbPassthrough::trackHostPort() {
+    // Programs that never raise DTR are not tracked; only a fall from open to
+    // closed shows that the updater is gone.
+    const bool open = (tud_cdc_n_get_line_state(0) & 0x01) != 0;
+    if (hostPortOpen_ && !open) updaterSession_ = false;
+    hostPortOpen_ = open;
 }
 
 bool UsbPassthrough::readHostLine(LineSettings& line) {
@@ -117,6 +145,7 @@ void UsbPassthrough::followHostLine() {
     // A new rate is a new session, for example an updater closing and a
     // console opening. Finish what was sent at the old rate before changing it.
     updaterSession_ = false;
+    resetSent_ = false;
     if (txAttached_) releaseTx();
     Serial1.end();
     line_ = wanted;
@@ -124,7 +153,7 @@ void UsbPassthrough::followHostLine() {
 }
 
 void UsbPassthrough::startUart() {
-    pinMode(AppConfig::kPanelTxPin, INPUT_PULLUP);
+    pinMode(AppConfig::kPanelTxPin, INPUT);
     txAttached_ = false;
     Serial1.setRxBufferSize(AppConfig::kPanelRxBufferSize);
     Serial1.setTxBufferSize(AppConfig::kPassthroughBufferSize);
@@ -143,7 +172,15 @@ bool UsbPassthrough::pumpHostToPanel() {
             buffer, std::min(sizeof(buffer), static_cast<size_t>(space)));
         if (count == 0) break;
         for (size_t index = 0; index < count; ++index) {
-            if (knock_.feed(buffer[index])) updaterSession_ = true;
+            if (knock_.feed(buffer[index])) {
+                if (!updaterSession_) panelAnswered_ = false;
+                updaterSession_ = true;
+                resetSent_ = false;
+            }
+            if (reset_.feed(buffer[index])) {
+                updaterSession_ = false;
+                resetSent_ = true;
+            }
         }
         attachTx();
         Serial1.write(buffer, count);
@@ -160,6 +197,7 @@ bool UsbPassthrough::pumpPanelToHost() {
         if (Serial1.available() <= 0) return false;
         toHostCount_ = Serial1.read(toHost_, sizeof(toHost_));
         if (toHostCount_ == 0) return false;
+        panelAnswered_ = true;
     }
     // Written to the USB stack directly: Serial discards output unless the PC
     // raises DTR, which plain three-wire serial programs do not.
@@ -182,17 +220,16 @@ void UsbPassthrough::attachTx() {
     txAttached_ = true;
     // Let the line idle high for two character times so the panel cannot
     // mistake the hand-over for a start bit.
-    delayMicroseconds(200);
+    delayMicroseconds(std::max<uint32_t>(200, 20000000UL / line_.baud));
 }
 
 void UsbPassthrough::releaseTx() {
-    // An idle transmitter holds off the panel's 345 MHz receiver, which shares
-    // this line, so let go of it when a console is quiet. The weak pull-up keeps
-    // the line idle. Never done during an update: letting go puts a stray byte
-    // on the receive side, and a slow erase could be replying just then.
+    // True high impedance, as in bridge mode: even a weak pull-up holds the line
+    // high while the panel starts.
     Serial1.flush(true);
-    pinMode(AppConfig::kPanelTxPin, INPUT_PULLUP);
+    pinMode(AppConfig::kPanelTxPin, INPUT);
     txAttached_ = false;
+    resetSent_ = false;
 }
 
 #else

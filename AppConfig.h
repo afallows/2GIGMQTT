@@ -9,7 +9,7 @@ namespace AppConfig {
 // kFirmwareVersion with every upload: besides naming the build, changing this
 // header forces the build timestamp in DeviceIdentity.cpp to be recompiled.
 constexpr char kFirmwareName[] = "GC2_BRIDGE";
-constexpr char kFirmwareVersion[] = "0.11.0";
+constexpr char kFirmwareVersion[] = "0.11.1";
 
 // Waveshare ESP32-S3-Zero. UART1 is routed away from UART0's boot-log pins so
 // startup output cannot be interpreted as a command by the panel.
@@ -38,6 +38,10 @@ constexpr uint32_t kBaudDetectDelayMs = 120000;
 constexpr uint32_t kBaudRetryDelayMs = 2000;
 constexpr uint32_t kBaudValidationWindowMs = 60000;
 constexpr uint32_t kCommandIntervalMs = 1000;
+// Idle time between attaching the TX pin and the first byte of a command.
+constexpr uint32_t kPanelTxSettleMs = 5;
+// How long an arm_flags request waits for the panel to reject it by name.
+constexpr uint32_t kArmFlagsReplyWaitMs = 2000;
 // The GC2 console task, not the serial line, is the bottleneck: commands sent
 // while it is still printing the previous reply push the UI task behind until
 // it data-aborts and the panel reboots (MANUAL_UART_CONSOLE.md 1.4). Every
@@ -99,6 +103,8 @@ constexpr uint32_t kPassthroughMinBaud = 300;
 constexpr uint32_t kPassthroughMaxBaud = 5000000;
 constexpr size_t kPassthroughBufferSize = 16384;
 constexpr uint32_t kPassthroughTxReleaseMs = 2000;
+// After the updater's restart command; the panel must not start with TX driven.
+constexpr uint32_t kPassthroughResetReleaseMs = 20;
 
 constexpr size_t kMaxConsoleCommandLength = 255;
 constexpr size_t kMaxQueuedConsoleCommands = 8;

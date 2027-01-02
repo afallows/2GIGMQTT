@@ -23,6 +23,9 @@ constexpr uint8_t kTelnetSubEnd = 240;
 constexpr uint8_t kTelnetEcho = 1;
 constexpr uint8_t kTelnetSuppressGoAhead = 3;
 
+constexpr char kArmAwayRemoteCommand[] = "arm_flags 0 A00";
+constexpr char kArmAwayPlainCommand[] = "arm_away 0";
+
 bool isHexDigit(char value) {
     return (value >= '0' && value <= '9') ||
            (value >= 'a' && value <= 'f') ||
@@ -55,6 +58,19 @@ bool parseEightHexDigitsAfter(const String& line, const String& marker,
     if (value == 0 || value == 0xFFFFFFFFUL) return false;
     output = value;
     return true;
+}
+
+// GC2 V1.5 has no panel serial number; its unlock code is derived from the
+// Z-Wave home ID, printed by panel_misc as "ZWAVE home ID  0x%08X". Newer
+// firmware prints "legacy ZWAVE home ID" and uses its real serial number, so
+// that line is deliberately not accepted. The "0x" is skipped only here: other
+// lines with "SN  0x..." describe sensors, not the panel.
+bool parseZwaveHomeId(const String& line, uint32_t& output) {
+    static const char kMarker[] = "ZWAVE home ID";
+    if (!line.startsWith(kMarker)) return false;
+    const int prefix = line.indexOf("0x", strlen(kMarker));
+    if (prefix < 0) return false;
+    return parseEightHexDigitsAfter(line.substring(prefix), "0x", output);
 }
 
 bool parseRtcDate(const String& line, uint8_t& month, uint8_t& day,
@@ -607,6 +623,25 @@ void PanelBridge::inspectPanelLine(const String& line) {
          parseEightHexDigitsAfter(line, "XCVR network ID", serialNumber))) {
         panelSerialNumber_ = serialNumber;
     }
+    uint32_t homeId = 0;
+    if (parseZwaveHomeId(line, homeId)) zwaveHomeId_ = homeId;
+
+    // Firmware without arm_flags (GC2 V1.5) rejects it by name and does
+    // nothing. Match the name: an empty line is rejected with the same text
+    // followed by stale characters.
+    if (alarmControlPhase_ == AlarmControlPhase::WaitCommand &&
+        alarmCommandText_ == kArmAwayRemoteCommand &&
+        line.indexOf("no matching diag commands for arm_flags") >= 0) {
+        // Resend from here rather than through the queue, so that a disarm
+        // already waiting still runs after this arm request, not before it.
+        alarmCommandText_ = kArmAwayPlainCommand;
+        alarmCommandTransmitted_ = false;
+        alarmControlStartedAt_ = millis();
+        alarmControlPhase_ = AlarmControlPhase::SendCommand;
+        nextAlarmControlActionAt_ = millis();
+        setAlarmCommandStatus(
+            "sending", "panel has no arm_flags command; using arm_away");
+    }
 
     uint8_t month = 0;
     uint8_t day = 0;
@@ -683,6 +718,12 @@ bool PanelBridge::sendBridgeCommand(const String& command) {
         return false;
     }
     if (!attachPanelTx()) return false;
+    // Switching the pin to the UART can put a stray 0x00 on the line. GC2 V1.5
+    // keeps it at the front of its line buffer and then reads the command as
+    // an empty string. Let the line settle, then end that junk line with its
+    // own CR. At worst the panel answers it with a harmless "invalid command".
+    delay(AppConfig::kPanelTxSettleMs);
+    panel_.write('\r');
     panel_.write(reinterpret_cast<const uint8_t*>(command.c_str()),
                  command.length());
     panel_.write('\r');
@@ -816,11 +857,32 @@ void PanelBridge::processUnlock() {
             nextUnlockActionAt_ = millis();
             break;
 
+        case UnlockPhase::SendHomeId:
+            if (sendBridgeCommand("panel_misc")) {
+                unlockPhase_ = UnlockPhase::WaitHomeId;
+                nextUnlockActionAt_ = millis() + 6000;
+            }
+            break;
+
+        case UnlockPhase::WaitHomeId:
+            unlockPhase_ = UnlockPhase::EvaluateIdentity;
+            nextUnlockActionAt_ = millis();
+            break;
+
         case UnlockPhase::EvaluateIdentity:
-            if (panelSerialNumber_ != 0 && panelYear_ != 0) {
+            if ((panelSerialNumber_ != 0 || zwaveHomeId_ != 0) &&
+                panelYear_ != 0) {
                 unlockPhase_ = UnlockPhase::SendUnlock;
                 nextUnlockActionAt_ = millis();
+            } else if (panelSerialNumber_ == 0 && panelYear_ != 0 &&
+                       !homeIdRequested_) {
+                // The date was read but no serial number was: try the GC2
+                // V1.5 source before repeating the whole sequence.
+                homeIdRequested_ = true;
+                unlockPhase_ = UnlockPhase::SendHomeId;
+                nextUnlockActionAt_ = millis();
             } else if (++identityAttempts_ < 3) {
+                homeIdRequested_ = false;
                 unlockPhase_ = UnlockPhase::SendCalibration;
                 nextUnlockActionAt_ = millis() + 3000;
             } else {
@@ -836,7 +898,8 @@ void PanelBridge::processUnlock() {
         case UnlockPhase::SendUnlock: {
             char command[24];
             const uint32_t code = calculateUnlockCode(
-                panelSerialNumber_, panelDay_, panelMonth_, panelYear_);
+                panelSerialNumber_ != 0 ? panelSerialNumber_ : zwaveHomeId_,
+                panelDay_, panelMonth_, panelYear_);
             snprintf(command, sizeof(command), "unlock %08lx",
                      static_cast<unsigned long>(code));
             if (sendBridgeCommand(command)) {
@@ -932,7 +995,9 @@ bool PanelBridge::requestAlarmCommand(AlarmCommand command) {
             // exit delay (the panel's auto-stay feature). 0x800 marks the
             // request remote, which skips auto-stay; 0x200 keeps the normal
             // exit delay that a remote request would otherwise skip.
-            requestedText = F("arm_flags 0 A00");
+            // Firmware without arm_flags falls back to plain arm_away in
+            // inspectPanelLine().
+            requestedText = kArmAwayRemoteCommand;
             break;
         case AlarmCommand::Disarm:
             requestedAction = F("disarm");
@@ -1100,7 +1165,10 @@ void PanelBridge::processAlarmControl() {
                 parser_.noteBridgeCommand(alarmCommandAction_);
                 alarmCommandTransmitted_ = true;
                 alarmControlPhase_ = AlarmControlPhase::WaitCommand;
-                nextAlarmControlActionAt_ = millis() + 250;
+                nextAlarmControlActionAt_ =
+                    millis() + (alarmCommandText_ == kArmAwayRemoteCommand
+                                    ? AppConfig::kArmFlagsReplyWaitMs
+                                    : 250);
                 setAlarmCommandStatus("submitted", "command sent with persistent debug access");
             }
             break;
@@ -1130,8 +1198,11 @@ void PanelBridge::finishAlarmControl() {
     nextAlarmControlActionAt_ = 0;
 
     if (alarmCommandTransmitted_) {
-        setAlarmCommandStatus("submitted",
-                              "command sent; panel output confirmation pending");
+        setAlarmCommandStatus(
+            "submitted",
+            alarmCommandText_ == kArmAwayPlainCommand
+                ? "arm_away sent; panel may choose Stay if no exit door opens"
+                : "command sent; panel output confirmation pending");
         if (alarmCommandAction_.startsWith("zone_chime_")) {
             // The zone_chime echo is only a database transaction trace. The
             // authoritative value is the "Ch" column of a fresh zone_info
@@ -1647,6 +1718,8 @@ void PanelBridge::enterMonitorMode() {
 
 void PanelBridge::scheduleAutomaticUnlock() {
     panelSerialNumber_ = 0;
+    zwaveHomeId_ = 0;
+    homeIdRequested_ = false;
     panelMonth_ = 0;
     panelDay_ = 0;
     panelYear_ = 0;

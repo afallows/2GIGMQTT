@@ -57,6 +57,8 @@ class PanelBridge {
         WaitBuildInfo,
         SendRtc,
         WaitRtc,
+        SendHomeId,
+        WaitHomeId,
         EvaluateIdentity,
         SendUnlock,
         WaitUnlock,
@@ -108,6 +110,8 @@ class PanelBridge {
     uint8_t unlockVerificationAttempts_ = 0;
     uint32_t nextUnlockSupervisionAt_ = 0;
     uint32_t panelSerialNumber_ = 0;
+    uint32_t zwaveHomeId_ = 0;  // Unlock fallback for GC2 V1.5 only.
+    bool homeIdRequested_ = false;
     uint8_t panelMonth_ = 0;
     uint8_t panelDay_ = 0;
     uint16_t panelYear_ = 0;

@@ -35,12 +35,18 @@ class Gc2ConsoleParser {
     String bridgeCommandAction_;
     uint32_t bridgeCommandAt_ = 0;
     uint32_t troubleSnapshotStartedAt_ = 0;
+    // build_info block of GC2 V1.5; ignored once a BUILDINFO: line is seen.
+    uint32_t blockBuild_ = 0;
+    bool inBuildInfoBlock_ = false;
+    bool buildInfoLineSeen_ = false;
     uint32_t alarmMemorySnapshotStartedAt_ = 0;
 
     static String normalizeState(String value);
     static String collapseSpaces(String value);
     bool parseZonePacket(const String& line);
     bool parseZoneSnapshot(const String& line);
+    bool parseZoneTableRow(const String& line);
+    bool parseZoneTroubleV15(const String& line);
     bool parseZoneState(const String& line);
     bool parseZoneEvent(const String& line);
     bool parseZoneTrouble(const String& line);

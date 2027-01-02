@@ -64,7 +64,7 @@ The first is for the whole device, the second for one relay of a multi-relay dev
 
 ## `zwave/<node>/availability`
 
-`online` or `offline`, from the panel's own failed-device mark. A device the panel hasn't judged yet is `online`.
+`online` or `offline`, from the panel's own failed-device mark. A device the panel hasn't judged yet is `online`. After a bridge restart, a device missing from the panel's first list stays listed but `offline` until a second list confirms that it is gone.
 
 ## `zwave/set`
 
@@ -78,7 +78,8 @@ Not retained. One command per message, for all devices:
 - `channel` is `0` unless the device has relays, and may be left out. `request_id` is optional, up to 32 characters from `A-Z a-z 0-9 - _`.
 - A command is never carried out late. If it is still waiting after 10 seconds (lock) or 30 seconds (everything else), it is dropped and reported as `expired`. Commands go out at most once a second, so 20 devices at once take about 20 seconds.
 - The message is read strictly: unknown or repeated keys, and `1` instead of `true`, are refused.
-- Up to 32 commands can wait. Further ones are refused with `busy`.
+- Lock commands go ahead of other waiting commands, but never ahead of an earlier one for the same device.
+- Up to 32 commands can wait. When the queue is full, a lock command takes the place of the last other command, which ends as `failed` with `busy`. Further ones are refused with `busy`.
 
 ## `zwave/command_status`
 

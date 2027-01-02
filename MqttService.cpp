@@ -104,6 +104,10 @@ void MqttService::loop() {
         connectIfNeeded();
         return;
     }
+    // A deadline that passed more than 2^31 ms (24.8 days) ago would read as
+    // still to come, so keep passed ones current during a long connection.
+    if (deadlineReached(nextConnectAt_)) nextConnectAt_ = millis();
+    if (deadlineReached(nextDiagnosticAt_)) nextDiagnosticAt_ = millis();
 
     client_.loop();
     if (!client_.connected() || !deadlineReached(nextPublishAt_)) return;

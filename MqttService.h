@@ -6,6 +6,7 @@
 
 #include "CredentialStore.h"
 #include "Gc2State.h"
+#include "ZwavePublisher.h"
 
 class PanelBridge;
 
@@ -20,6 +21,7 @@ class MqttService {
     void stopNetwork();
     void loop();
     bool enabled() const { return settings_.enabled; }
+    static void eraseZwaveNodes();
 
   private:
     static constexpr uint8_t kLegacySensorDiscoveryCount = 10;
@@ -51,6 +53,8 @@ class MqttService {
     String bypassCommandTopic_;
     String zoneChimeCommandTopic_;
     String sounderVolumeCommandTopic_;
+    String zwaveCommandTopic_;
+    ZwavePublisher zwavePublisher_;
     uint8_t discoveryStage_ = 0;
     uint16_t legacyCleanupStage_ = kLegacyCleanupCount;
     uint16_t nativeCleanupStage_ = kNativeDiscoveryCleanupCount;
@@ -105,6 +109,10 @@ class MqttService {
     bool publishAlarmMemoryState();
     bool publishZoneState(uint8_t zone,
                           const Gc2State::ZoneTransition* transition = nullptr);
+    bool publishZwave();
+    void publishZwaveFarewell();
+    void loadZwaveNodes();
+    void saveZwaveNodes();
     bool publishDiagnostics();
     bool publishBaudState();
     bool publishRetained(const String& suffix, const String& payload);

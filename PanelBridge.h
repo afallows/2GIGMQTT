@@ -10,6 +10,7 @@
 #include "CredentialStore.h"
 #include "Gc2ConsoleParser.h"
 #include "ZoneMemory.h"
+#include "ZwaveService.h"
 
 class PanelBridge {
   public:
@@ -24,6 +25,10 @@ class PanelBridge {
     void stopNetwork();
     // Hand the panel UART to USB passthrough. Only a restart takes it back.
     void releaseForPassthrough();
+    // Ends all Z-Wave activity. Before passthrough this comes ahead of the
+    // MQTT disconnect, so that the outcome can still be published.
+    void stopZwave() { zwave_.setLink(ZwaveLink::Off, millis()); }
+    ZwaveService& zwave() { return zwave_; }
     // True after /passthrough is entered on the Telnet console.
     bool passthroughRequested() const { return passthroughRequested_; }
     void requestAutoBaud();
@@ -150,6 +155,8 @@ class PanelBridge {
     uint32_t nextAlarmControlActionAt_ = 0;
     uint32_t alarmControlStartedAt_ = 0;
     bool alarmCommandTransmitted_ = false;
+    ZwaveService zwave_;
+    uint32_t zwaveReadSentAt_ = 0;
     uint32_t clientConnectedAt_ = 0;
     uint32_t clientBlockedSince_ = 0;
     uint32_t clientDroppedBytes_ = 0;
@@ -197,6 +204,8 @@ class PanelBridge {
     bool sendBridgeCommand(const String& command);
     bool sendMonitorCommand(const char* command);
     void processMonitorPolling();
+    void processZwave();
+    bool monitorPollDue() const;
     static uint32_t calculateUnlockCode(uint32_t serialNumber, uint8_t day,
                                         uint8_t month, uint16_t year);
 

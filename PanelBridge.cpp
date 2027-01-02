@@ -127,6 +127,8 @@ void PanelBridge::begin() {
     panel_.end();
     pinMode(AppConfig::kPanelTxPin, INPUT);
 
+    zwave_.begin(esp_random());
+
     // An unprovisioned bridge stays listen-only: its owner has not yet
     // chosen whether it may transmit.
     setListenOnly(!credentials_.hasTelnetPassword() ||
@@ -178,6 +180,7 @@ void PanelBridge::releaseForPassthrough() {
         "USB passthrough started; the bridge is offline until it restarts.");
     flushClient(true);
     abortAlarmControl("USB passthrough started");
+    stopZwave();
     stopNetwork();
     panel_.end();
     pinMode(AppConfig::kPanelTxPin, INPUT);
@@ -194,8 +197,9 @@ void PanelBridge::loop() {
         processUnlock();
         processUnlockSupervisor();
         processAlarmControl();
-        processMonitorPolling();
     }
+    processZwave();
+    if (panelReady()) processMonitorPolling();
     processServer();
     processManualCommandQueue();
 }
@@ -417,6 +421,7 @@ void PanelBridge::restartBaudDetection() {
     }
     pinMode(AppConfig::kPanelTxPin, INPUT);
     abortAlarmControl("panel UART restarted");
+    stopZwave();
     currentBaud_ = 0;
     baudState_ = BaudState::RetryDelay;
     baudStateStartedAt_ = millis() - AppConfig::kBaudRetryDelayMs;
@@ -456,6 +461,7 @@ void PanelBridge::startPanelUart(uint32_t baud) {
     }
     pinMode(AppConfig::kPanelTxPin, INPUT);
     abortAlarmControl("panel UART restarted");
+    stopZwave();
     panel_.setRxBufferSize(AppConfig::kPanelRxBufferSize);
     panel_.setTxBufferSize(AppConfig::kPanelTxBufferSize);
     panel_.begin(baud, SERIAL_8N1, AppConfig::kPanelRxPin,
@@ -521,6 +527,15 @@ void PanelBridge::sendStatusReport() {
     report += uartFrameErrorCount_.load();
     report += F("\r\n  Telnet dropped: ");
     report += telnetDroppedTotal_;
+    report += F("\r\n  Z-Wave:         ");
+    report += zwave_.support() == ZwaveSupport::Yes  ? F("supported")
+              : zwave_.support() == ZwaveSupport::No ? F("not supported")
+                                                     : F("not known yet");
+    report += F(", ");
+    report += zwave_.devices().deviceCount();
+    report += F(" devices, ");
+    report += zwave_.damagedCount();
+    report += F(" damaged records");
     report += F("\r\n  uptime seconds: ");
     report += millis() / 1000;
     sendClientStatus(report);
@@ -588,6 +603,12 @@ void PanelBridge::processPanelByte(uint8_t value) {
 }
 
 void PanelBridge::inspectPanelLine(const String& line) {
+    // Before everything else, also when damaged: the code below would take a
+    // lock's "val=unlocked" for the panel's debug unlock.
+    if (zwave_.handleLine(line.c_str(), line.length(), millis())) {
+        state_.notePanelLine(true);
+        return;
+    }
     parser_.processLine(line);
 
     if (line.indexOf("TROUBLE_MEMORY_UPDATED") >= 0) {
@@ -611,6 +632,8 @@ void PanelBridge::inspectPanelLine(const String& line) {
     if ((unlockPhase_ == UnlockPhase::WaitUnlock ||
          unlockPhase_ == UnlockPhase::SendVerification ||
          unlockPhase_ == UnlockPhase::WaitVerification) &&
+        // The console may echo a zwb_set that unlocks a door.
+        lowercase.indexOf("zwb_") < 0 &&
         (lowercase.indexOf("unlocked") >= 0 ||
          lowercase.indexOf("not locked") >= 0)) {
         debugLockState_ = 2;
@@ -786,6 +809,67 @@ void PanelBridge::processMonitorPolling() {
         sendMonitorCommand("alarm_memory")) {
         parser_.beginAlarmMemorySnapshot();
         nextAlarmMemoryPollAt_ = millis() + AppConfig::kAlarmMemoryRefreshMs;
+    }
+}
+
+bool PanelBridge::monitorPollDue() const {
+    if (txMode_ != TxMode::Monitor) return false;
+    for (const uint32_t deadline :
+         {nextZoneMetadataPollAt_, nextZoneStatePollAt_, nextZoneTroublePollAt_,
+          nextSounderStatusPollAt_, nextPanelStatusPollAt_,
+          nextAlarmMemoryPollAt_}) {
+        if (deadlineReached(deadline)) return true;
+    }
+    return false;
+}
+
+void PanelBridge::processZwave() {
+    if (!panelReady() || listenOnly_ || txMode_ == TxMode::Passive) {
+        zwave_.setLink(ZwaveLink::Off, millis());
+    } else if (unlockPhase_ == UnlockPhase::Complete && debugLockState_ == 2) {
+        zwave_.setLink(ZwaveLink::Open, millis());
+    } else if (debugLockState_ == 1 ||
+               (unlockPhase_ != UnlockPhase::SendVerification &&
+                unlockPhase_ != UnlockPhase::WaitVerification)) {
+        // The five-minute check of an unlocked panel only verifies, and is no
+        // reason to start over.
+        zwave_.setLink(ZwaveLink::Locked, millis());
+    }
+    zwave_.loop(millis());
+
+    // Alarm commands, the unlock and typed commands all go first.
+    if (zwave_.link() != ZwaveLink::Open ||
+        unlockPhase_ != UnlockPhase::Complete || debugLockState_ != 2 ||
+        alarmControlPhase_ != AlarmControlPhase::Idle ||
+        !protectedQueue_.empty() || !commandQueue_.empty() ||
+        millis() - lastPanelCommandAt_ < AppConfig::kCommandIntervalMs) {
+        return;
+    }
+
+    // The polls need a pause, which a steady stream of commands never leaves.
+    // Hold the commands back once the zone poll is a whole interval late.
+    const bool lagging = !deadlineReached(pollBackoffUntil_);
+    const bool zonePollLate =
+        txMode_ == TxMode::Monitor && !lagging &&
+        deadlineReached(nextZoneStatePollAt_ + AppConfig::kZoneStateRefreshMs);
+    if (!zonePollLate) {
+        const char* command = zwave_.nextCommand(millis());
+        if (command != nullptr) {
+            if (sendBridgeCommand(command)) zwave_.sent(lastPanelCommandAt_);
+            return;
+        }
+    }
+
+    // Reading the devices takes turns with the polls.
+    if (lagging ||
+        millis() - lastPanelCommandAt_ < AppConfig::kMonitorPollSpacingMs ||
+        (zwaveReadSentAt_ == lastPanelCommandAt_ && monitorPollDue())) {
+        return;
+    }
+    const char* read = zwave_.nextRead(millis());
+    if (read != nullptr && sendBridgeCommand(read)) {
+        zwaveReadSentAt_ = lastPanelCommandAt_;
+        zwave_.sent(lastPanelCommandAt_);
     }
 }
 
@@ -1697,6 +1781,7 @@ void PanelBridge::setListenOnly(bool enabled) {
 
 void PanelBridge::enterPassiveMode(const char* reason) {
     txMode_ = TxMode::Passive;
+    stopZwave();
     commandQueue_.clear();
     abortAlarmControl(reason);
     unlockPhase_ = UnlockPhase::NotStarted;

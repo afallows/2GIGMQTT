@@ -1,5 +1,7 @@
 #include "MqttService.h"
 
+#include <Preferences.h>
+
 #include "AppConfig.h"
 #include "DeviceIdentity.h"
 #include "PanelBridge.h"
@@ -7,6 +9,8 @@
 namespace {
 constexpr char kHomeAssistantStatusTopic[] = "homeassistant/status";
 constexpr char kTransportSchema[] = "gc2-mqtt-v1";
+constexpr char kZwaveNamespace[] = "gc2zwave";
+constexpr char kZwaveNodesKey[] = "nodes";
 constexpr char const* kBaseDiscoveryObjectIds[] = {
     "panel_state",   "battery_state", "battery_voltage",
     "firmware",      "received_lines", "unknown_lines",
@@ -31,6 +35,7 @@ MqttService::MqttService(CredentialStore& credentials, Gc2State& state,
 
 void MqttService::begin() {
     deviceId_ = DeviceIdentity::mqttDeviceId();
+    loadZwaveNodes();
 
     client_.setBufferSize(AppConfig::kMqttBufferSize);
     client_.setSocketTimeout(AppConfig::kMqttSocketTimeoutSeconds);
@@ -59,6 +64,7 @@ void MqttService::reloadSettings() {
     bypassCommandTopic_ = makeTopic("panel/bypass/set");
     zoneChimeCommandTopic_ = makeTopic("panel/zone_chime/set");
     sounderVolumeCommandTopic_ = makeTopic("panel/sounder_volume/set");
+    zwaveCommandTopic_ = makeTopic("zwave/set");
     if (settings_.enabled) {
         client_.setServer(settings_.host.c_str(), settings_.port);
         Serial.print(F("[mqtt] Configured broker "));
@@ -84,6 +90,7 @@ void MqttService::setNetworkReady(bool ready) {
 void MqttService::stopNetwork() {
     networkReady_ = false;
     if (client_.connected()) {
+        publishZwaveFarewell();
         // A clean disconnect suppresses the broker's last-will message.
         client_.publish(availabilityTopic_.c_str(), "offline", true);
         client_.disconnect();
@@ -138,6 +145,7 @@ void MqttService::connectIfNeeded() {
     client_.publish(bypassCommandTopic_.c_str(), "", true);
     client_.publish(zoneChimeCommandTopic_.c_str(), "", true);
     client_.publish(sounderVolumeCommandTopic_.c_str(), "", true);
+    client_.publish(zwaveCommandTopic_.c_str(), "", true);
     if (!state_.sounderVolumeKnown()) {
         // An old retained value is not authoritative after an ESP restart.
         // Clear it until the panel supplies a fresh read-back.
@@ -149,6 +157,7 @@ void MqttService::connectIfNeeded() {
     client_.subscribe(bypassCommandTopic_.c_str());
     client_.subscribe(zoneChimeCommandTopic_.c_str());
     client_.subscribe(sounderVolumeCommandTopic_.c_str());
+    client_.subscribe(zwaveCommandTopic_.c_str());
     resetPublishTracking();
     state_.markAllForRepublish();
     nextPublishAt_ = millis();
@@ -175,6 +184,12 @@ void MqttService::clearPolledTopics() {
 
 void MqttService::onMessage(char* topic, uint8_t* payload,
                             unsigned int length) {
+    // Before the lowercasing below: the request_id has to come back unchanged.
+    if (strcmp(topic, zwaveCommandTopic_.c_str()) == 0) {
+        bridge_.zwave().request(reinterpret_cast<const char*>(payload), length,
+                                millis());
+        return;
+    }
     String message;
     message.reserve(length);
     for (unsigned int index = 0; index < length; ++index) {
@@ -343,6 +358,7 @@ void MqttService::resetPublishTracking() {
     publishedBaudState_ = String();
     publishedDebugUnlockState_ = String();
     nextDiagnosticAt_ = millis();
+    zwavePublisher_.reset();
 }
 
 void MqttService::publishNext() {
@@ -485,6 +501,7 @@ void MqttService::publishNext() {
             return;
         }
     }
+    if (publishZwave()) return;
     if ((state_.diagnosticRevision() != publishedDiagnosticRevision_ ||
          bridge_.debugUnlockState() != publishedDebugUnlockState_) &&
         deadlineReached(nextDiagnosticAt_)) {
@@ -1149,6 +1166,67 @@ bool MqttService::publishZoneState(uint8_t zoneNumber,
         }
     }
     return true;
+}
+
+// True when this step was used.
+bool MqttService::publishZwave() {
+    ZwavePublisher::Message message;
+    if (zwavePublisher_.next(bridge_.zwave(), millis(), message)) {
+        if (publishRetained(message.topic, message.payload)) {
+            zwavePublisher_.published(bridge_.zwave(), millis());
+        }
+        return true;
+    }
+    if (zwavePublisher_.takeMemoryChange()) saveZwaveNodes();
+    return false;
+}
+
+void MqttService::publishZwaveFarewell() {
+    // Off means that the bridge went silent on purpose. When only Wi-Fi was
+    // lost, the reports are kept for the next connection.
+    if (bridge_.zwave().link() != ZwaveLink::Off) return;
+    ZwavePublisher::Message message;
+    while (zwavePublisher_.nextFarewell(bridge_.zwave(), message) &&
+           publishRetained(message.topic, message.payload)) {
+        zwavePublisher_.published(bridge_.zwave(), millis());
+    }
+}
+
+void MqttService::loadZwaveNodes() {
+    Preferences preferences;
+    if (!preferences.begin(kZwaveNamespace, true)) return;
+    uint8_t nodes[ZwavePublisher::kMemorySize];
+    zwavePublisher_.restoreMemory(
+        nodes, preferences.getBytes(kZwaveNodesKey, nodes, sizeof(nodes)));
+    preferences.end();
+}
+
+void MqttService::saveZwaveNodes() {
+    uint8_t nodes[ZwavePublisher::kMemorySize];
+    uint8_t saved[ZwavePublisher::kMemorySize];
+    const size_t length = zwavePublisher_.saveMemory(nodes);
+    Preferences preferences;
+    if (!preferences.begin(kZwaveNamespace, false)) return;
+    // An unchanged list is not rewritten, to spare the flash.
+    if (length == 0) {
+        if (preferences.isKey(kZwaveNodesKey)) {
+            preferences.remove(kZwaveNodesKey);
+        }
+    } else if (preferences.getBytesLength(kZwaveNodesKey) != length ||
+               preferences.getBytes(kZwaveNodesKey, saved, length) != length ||
+               memcmp(nodes, saved, length) != 0) {
+        if (preferences.putBytes(kZwaveNodesKey, nodes, length) != length) {
+            Serial.println(F("[zwave] Could not save the node list."));
+        }
+    }
+    preferences.end();
+}
+
+void MqttService::eraseZwaveNodes() {
+    Preferences preferences;
+    if (!preferences.begin(kZwaveNamespace, false)) return;
+    preferences.clear();
+    preferences.end();
 }
 
 bool MqttService::publishDiagnostics() {

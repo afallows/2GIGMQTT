@@ -184,7 +184,7 @@ The ESP32 handles these local commands and never forwards them verbatim:
 | Command | Action |
 |---|---|
 | `/monitor` | Automatic-control monitor mode. Blocks arbitrary typed panel commands, resumes persistent debug-unlock supervision, and schedules a zone-programming refresh. |
-| `/status` | Show firmware, panel access, baud rate, and receive-error and dropped-output counters. |
+| `/status` | Show firmware, panel access, baud rate, receive-error and dropped-output counters, and whether the panel supports Z-Wave. |
 | `/zones` | List known zones with their type, name, and whether they came from the panel or were learned. |
 | `/zones forget` | Clear saved zone names and types and start again. |
 | `/passive on` | Save listen-only: never transmit to the panel, including after restarts. |
@@ -460,6 +460,20 @@ Firmware upgrading from the original direct MQTT-discovery releases
 automatically deletes those retained Home Assistant entities. The custom
 integration then owns the alarm panel, zones, bypass controls, and diagnostics,
 preventing duplicate alarm entities.
+
+## Z-Wave devices
+
+The bridge can publish and control the panel's own Z-Wave devices: switches,
+dimmers, locks, thermostats, and sensors. This needs **custom panel firmware**
+that answers the `zwb_` console commands. Stock GC2 firmware does not; the
+bridge then asks up to three times after each debug unlock, and everything else
+works as usual.
+
+Alarm commands always go before Z-Wave commands, and a Z-Wave command that
+waits too long is dropped instead of being carried out late. See
+[the Z-Wave topics](docs/zwave-mqtt.md) for the MQTT messages. Anyone who can
+publish to the broker can unlock a door, so use a broker with a password on a
+trusted network.
 
 ## Home Assistant GC2 integration
 

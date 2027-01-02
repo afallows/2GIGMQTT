@@ -179,6 +179,7 @@ void processFactoryResetButton() {
     MDNS.end();
     credentialStore.clear();
     ZoneMemory::erase();
+    MqttService::eraseZwaveNodes();
     statusLed.setProvisioned(false);
     WiFi.disconnect(true, true);
     delay(300);
@@ -188,6 +189,7 @@ void processFactoryResetButton() {
 void startPassthrough() {
     Serial.println(F("[usb] Passing USB through to the panel."));
     provisioningPortal.stop();
+    panelBridge.stopZwave();
     mqttService.stopNetwork();
     otaService.stopNetwork();
     MDNS.end();

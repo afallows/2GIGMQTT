@@ -7,6 +7,7 @@ CRC, so the C++ code is never checked against itself.
 """
 
 import binascii
+import json
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,15 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TEST_SOURCE = HERE / "test_zwave.cpp"
+SERVICE_TEST = HERE / "test_service.cpp"
 SOURCES = ["ZwaveRecord.cpp", "ZwaveDevices.cpp", "ZwaveCommand.cpp"]
+SERVICE_SOURCES = ["ZwaveControl.cpp", "ZwaveService.cpp", "ZwavePublisher.cpp"]
+BRIDGE_TEST = HERE / "test_bridge.cpp"
+# Part of the sketch, built against the small Arduino stand-in in host/.
+BRIDGE_SOURCES = [
+    "PanelBridge.cpp", "MqttService.cpp", "Gc2ConsoleParser.cpp",
+    "Gc2State.cpp", "ZoneMemory.cpp", "ZoneVocabulary.cpp",
+]
 
 
 def record(body: str) -> str:
@@ -52,25 +61,63 @@ def find_vcvars() -> Path:
     return Path(result.stdout.strip(), "VC/Auxiliary/Build/vcvars64.bat")
 
 
+def compile_command(
+    name: str, sources: list[Path], include: Path, warnings: str = "/W4 /WX"
+) -> str:
+    return (
+        f"cl /nologo /std:c++17 {warnings} /EHsc /Zi /fsanitize=address"
+        " /D_CRT_SECURE_NO_WARNINGS"
+        f' /I"{ROOT}" /I"{include}" /Fe:{name}.exe '
+        + " ".join(f'"{source}"' for source in sources)
+        + " || exit /b 1\n"
+    )
+
+
+def check_payloads(path: Path) -> None:
+    """Every published object must be JSON without repeated keys."""
+
+    def unique(pairs: list) -> dict:
+        assert len({key for key, _ in pairs}) == len(pairs), pairs
+        return dict(pairs)
+
+    lines = set(path.read_text(encoding="utf-8").splitlines())
+    for line in lines:
+        json.loads(line, object_pairs_hook=unique)
+    print(f"{len(lines)} different payloads are valid JSON")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="zwave_tests_") as name:
         build = Path(name)
         write_vectors(build / "zwave_vectors.h")
-        sources = [TEST_SOURCE, *(ROOT / source for source in SOURCES)]
+        sources = [ROOT / source for source in SOURCES]
+        service = [ROOT / source for source in SERVICE_SOURCES]
         script = build / "build.bat"
         # The sanitizer's DLL is only on the path inside this environment, so
         # the same script also runs the tests.
         script.write_text(
             "@echo off\n"
             f'call "{find_vcvars()}" >nul 2>nul || exit /b 1\n'
-            "cl /nologo /std:c++17 /W4 /WX /EHsc /Zi /fsanitize=address"
-            f' /I"{ROOT}" /I"{build}" /Fe:test_zwave.exe '
-            + " ".join(f'"{source}"' for source in sources)
-            + " || exit /b 1\n"
-            ".\\test_zwave.exe\n",
+            + compile_command("test_zwave", [TEST_SOURCE, *sources], build)
+            + compile_command(
+                "test_service", [SERVICE_TEST, *sources, *service], build
+            )
+            + compile_command(
+                "test_bridge",
+                [BRIDGE_TEST, *sources, *service,
+                 *(ROOT / source for source in BRIDGE_SOURCES)],
+                HERE / "host",
+                "/W3 /wd4267",
+            )
+            + ".\\test_zwave.exe || exit /b 1\n"
+            ".\\test_service.exe || exit /b 1\n"
+            ".\\test_bridge.exe\n",
             encoding="mbcs",
         )
-        return subprocess.run(["cmd", "/c", str(script)], cwd=build).returncode
+        result = subprocess.run(["cmd", "/c", str(script)], cwd=build).returncode
+        if result == 0:
+            check_payloads(build / "payloads.txt")
+        return result
 
 
 if __name__ == "__main__":

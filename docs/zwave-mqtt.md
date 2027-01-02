@@ -92,7 +92,7 @@ Not retained. Checks whether one device answers, for example to bring a device b
 - `request_id` is optional, as in `zwave/set`, and the message is read just as strictly.
 - It works while the device is `offline`. Only send it when a person asks for it, never on a timer: it uses up lock batteries.
 - One ping per device at a time. Another one is refused with `busy` while it runs, and for 5 seconds after it was sent. If the panel never reported how a ping ended, this lasts 40 seconds.
-- Pings run one after another, also for different devices, and commands go first. One that can't be sent within 60 seconds ends as `failed` with the reason `busy`.
+- Pings run one after another, also for different devices, and commands go first. One that can't be sent within 60 seconds ends as `failed` with the reason `busy`. It ends as `failed` with the reason `unavailable` when the bridge doesn't know the panel's clock.
 - A ping never changes `availability` by itself: a device that answers comes back `online` when the panel says so. A device without power can also stay `online` for a long time after a ping without an answer.
 
 ## `zwave/ping_status`

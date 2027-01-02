@@ -5,18 +5,17 @@
 #include <new>
 
 struct ZwaveControl::Storage {
-    Command commands[kMaxCommands];
+    Command commands[kSlots];  // The pings last.
     // In the order they arrived. One more than can be accepted, for a command
     // that goes back to get a new id.
     uint8_t waiting[kMaxWaiting + 1];
     uint8_t waitingCount;
-    // A command has at most three reports: sent, accepted and its end.
     struct Entry {
         uint8_t command;
         ZwaveStatus status;
-    } reports[kMaxCommands * 3];
-    uint8_t firstReport;
-    uint8_t reportCount;
+    } reports[kMaxReports];
+    uint16_t firstReport;
+    uint16_t reportCount;
 };
 
 namespace {
@@ -236,9 +235,10 @@ const char* zwaveWord(ZwaveStatus status) {
         case ZwaveStatus::Done: return "done";
         case ZwaveStatus::Failed: return "failed";
         case ZwaveStatus::NoAnswer: return "no_answer";
-        case ZwaveStatus::Expired: break;
+        case ZwaveStatus::Expired: return "expired";
+        case ZwaveStatus::Unknown: break;
     }
-    return "expired";
+    return "unknown";
 }
 
 const char* zwaveWord(ZwaveFailure failure) {
@@ -277,13 +277,14 @@ void ZwaveControl::advanceId(uint16_t steps) {
 // ---- New commands ----
 
 // Returns false with the reason in failure. What could be read stays in
-// command, so that the sender can recognise the refusal.
+// command, so that the sender can recognise the refusal. A ping has neither
+// channel, property nor value.
 bool ZwaveControl::parse(const char* json, size_t length, Command& command,
                          ZwaveFailure& failure) {
     static const char* const kKeys[] = {"node", "channel", "property", "value",
                                         "request_id"};
     enum { kNode, kChannel, kProperty, kValue, kRequestId, kKeyCount };
-    command.property = ZwaveProperty::Unknown;
+    const bool ping = command.property == ZwaveProperty::Ping;
     failure = ZwaveFailure::Invalid;
     if (length > kMaxJsonLength) return false;
 
@@ -301,7 +302,8 @@ bool ZwaveControl::parse(const char* json, size_t length, Command& command,
         if (!good) break;
         int key = 0;
         while (key < kKeyCount && strcmp(name.text, kKeys[key]) != 0) ++key;
-        if (!name.usable || key == kKeyCount || given[key]) {
+        if (!name.usable || key == kKeyCount || given[key] ||
+            (ping && key != kNode && key != kRequestId)) {
             // Keep reading: the request_id may still follow.
             keysGood = false;
         } else {
@@ -320,9 +322,10 @@ bool ZwaveControl::parse(const char* json, size_t length, Command& command,
         memcpy(command.requestId, requestId.text, sizeof(command.requestId));
     }
     if (!good || !keysGood || !idGood || !scanner.atEnd() || !given[kNode] ||
-        !given[kProperty] || !given[kValue] || !isWhole(values[kNode]) ||
+        !isWhole(values[kNode]) ||
         (given[kChannel] && !isWhole(values[kChannel])) ||
-        values[kProperty].type != ValueType::Text) {
+        (!ping && (!given[kProperty] || !given[kValue] ||
+                   values[kProperty].type != ValueType::Text))) {
         return false;
     }
 
@@ -334,6 +337,10 @@ bool ZwaveControl::parse(const char* json, size_t length, Command& command,
         return false;
     }
     command.node = static_cast<uint8_t>(node.tenths / 10);
+    if (ping) {
+        command.value = 1;
+        return true;
+    }
     if (given[kChannel]) {
         if (!channel.usable || channel.tenths < 0 ||
             channel.tenths > kZwaveMaxChannel * 10) {
@@ -350,23 +357,10 @@ bool ZwaveControl::parse(const char* json, size_t length, Command& command,
     return convertValue(values[kValue], command.property, command.value);
 }
 
-uint8_t ZwaveControl::readPing(const char* json, size_t length) {
-    if (length > kMaxJsonLength) return 0;
-    Scanner scanner(json, length);
-    Value name{};
-    Value node{};
-    if (!scanner.take('{') || !scanner.readText(name) || !name.usable ||
-        strcmp(name.text, "node") != 0 || !scanner.take(':') ||
-        !scanner.readValue(node) || !scanner.take('}') || !scanner.atEnd() ||
-        !isWhole(node) || !node.usable || node.tenths < 10 ||
-        node.tenths > kZwaveMaxNode * 10) {
-        return 0;
-    }
-    return static_cast<uint8_t>(node.tenths / 10);
-}
-
 uint8_t ZwaveControl::add(const Command& command) {
-    for (uint8_t index = 0; index < kMaxCommands; ++index) {
+    const bool ping = command.property == ZwaveProperty::Ping;
+    const uint8_t end = ping ? kSlots : kMaxCommands;
+    for (uint8_t index = ping ? kMaxCommands : 0; index < end; ++index) {
         if (storage_->commands[index].stage != Stage::Free) continue;
         storage_->commands[index] = command;
         return index;
@@ -376,7 +370,7 @@ uint8_t ZwaveControl::add(const Command& command) {
 
 void ZwaveControl::request(const char* json, size_t length,
                            const ZwaveDevices& devices, ZwaveFailure panel,
-                           uint32_t nowMs) {
+                           uint32_t nowMs, bool ping) {
     if (length == 0) return;  // Someone cleared a retained message.
     if (storage_ == nullptr) storage_ = new (std::nothrow) Storage();
     if (storage_ == nullptr) {
@@ -385,17 +379,20 @@ void ZwaveControl::request(const char* json, size_t length,
     }
     Command command{};
     command.stage = Stage::Waiting;
+    command.property = ping ? ZwaveProperty::Ping : ZwaveProperty::Unknown;
     command.receivedMs = nowMs;
     ZwaveFailure failure;
     if (parse(json, length, command, failure)) {
         failure = panel;
-        if (failure == ZwaveFailure::None) {
+        if (failure == ZwaveFailure::None && ping) {
+            failure = checkPing(devices, command);
+        } else if (failure == ZwaveFailure::None) {
             char line[kZwaveCommandSize];
             failure = failureFor(buildZwaveSet(
                 devices, nowMs, nextId_, command.node, command.channel,
                 command.property, command.value, line));
         }
-        if (failure == ZwaveFailure::None &&
+        if (failure == ZwaveFailure::None && !ping &&
             storage_->waitingCount >= kMaxWaiting) {
             // A lock takes the place of the last one that isn't.
             const uint8_t last = storage_->waiting[kMaxWaiting - 1];
@@ -413,9 +410,63 @@ void ZwaveControl::request(const char* json, size_t length,
         ++dropped_;
     } else if (failure != ZwaveFailure::None) {
         finish(index, ZwaveStatus::Failed, failure);
-    } else {
+    } else if (!ping) {
         addWaiting(index);
+    } else if (command.stage == Stage::AwaitPoll) {
+        askState(command.node);
     }
+}
+
+// ---- Pings ----
+
+// One at a time for a device, and none for five seconds after it was sent.
+ZwaveFailure ZwaveControl::checkPing(const ZwaveDevices& devices,
+                                     Command& ping) const {
+    char line[kZwaveCommandSize];
+    const ZwaveCheck check = buildZwavePoll(devices, ping.node, line);
+    if (check != ZwaveCheck::Ok) return failureFor(check);
+    if (!devices.hello().ping) ping.stage = Stage::AwaitPoll;
+    return findPing(ping.node) != kNone || devices.pingedJustNow(ping.node)
+               ? ZwaveFailure::Busy
+               : ZwaveFailure::None;
+}
+
+uint8_t ZwaveControl::findPing(uint8_t node) const {
+    for (uint8_t index = kMaxCommands;
+         storage_ != nullptr && index < kSlots; ++index) {
+        const Command& ping = storage_->commands[index];
+        if (ping.node == node && ping.stage != Stage::Free &&
+            ping.stage != Stage::Ended) {
+            return index;
+        }
+    }
+    return kNone;
+}
+
+// The one that waits longest. Only one is with the panel at a time: a device
+// that doesn't answer can hold up what the panel sends after it for so long
+// that a lock command behind several of them would come too late.
+uint8_t ZwaveControl::nextPing(uint32_t nowMs) const {
+    uint8_t found = kNone;
+    uint32_t longest = 0;
+    for (uint8_t index = kMaxCommands; index < kSlots; ++index) {
+        const Command& ping = storage_->commands[index];
+        if (ping.stage == Stage::AwaitAck || ping.stage == Stage::AwaitResult) {
+            return kNone;
+        }
+        const uint32_t waited = nowMs - ping.receivedMs;
+        if (ping.stage == Stage::Waiting &&
+            (found == kNone || waited > longest)) {
+            found = index;
+            longest = waited;
+        }
+    }
+    return found;
+}
+
+// Pings come after everything else.
+uint8_t ZwaveControl::nextIndex(uint32_t nowMs) const {
+    return storage_->waitingCount > 0 ? storage_->waiting[0] : nextPing(nowMs);
 }
 
 // ---- Sending ----
@@ -447,6 +498,11 @@ bool ZwaveControl::lockWaiting() const {
                ZwaveProperty::Lock;
 }
 
+bool ZwaveControl::pingNext(uint32_t nowMs) const {
+    return storage_ != nullptr && active_ == kNone &&
+           storage_->waitingCount == 0 && nextPing(nowMs) != kNone;
+}
+
 const char* ZwaveControl::activeRequestId() const {
     return active_ == kNone ? nullptr : storage_->commands[active_].requestId;
 }
@@ -459,7 +515,8 @@ void ZwaveControl::removeWaiting(uint8_t position) {
 
 uint8_t ZwaveControl::runningCount() const {
     uint8_t total = 0;
-    for (const Command& command : storage_->commands) {
+    for (uint8_t index = 0; index < kMaxCommands; ++index) {
+        const Command& command = storage_->commands[index];
         if (command.stage == Stage::AwaitAck ||
             command.stage == Stage::AwaitResult) {
             ++total;
@@ -477,8 +534,8 @@ bool ZwaveControl::surelyDamaged() const {
     return damaged_ >= sends_ && !damageUnclear_;
 }
 
-void ZwaveControl::loop(uint32_t nowMs) {
-    if (storage_ == nullptr) return;
+uint8_t ZwaveControl::loop(uint32_t nowMs) {
+    if (storage_ == nullptr) return 0;
     for (uint8_t position = 0; position < storage_->waitingCount;) {
         const uint8_t index = storage_->waiting[position];
         const Command& command = storage_->commands[index];
@@ -511,13 +568,27 @@ void ZwaveControl::loop(uint32_t nowMs) {
             }
         }
     }
-    for (uint8_t index = 0; index < kMaxCommands; ++index) {
+    for (uint8_t index = 0; index < kSlots; ++index) {
         const Command& command = storage_->commands[index];
         if (command.stage == Stage::AwaitResult &&
-            nowMs - command.sinceMs >= kResultTimeoutMs) {
+            nowMs - command.sinceMs >=
+                (index < kMaxCommands ? kResultTimeoutMs : kPingTimeoutMs)) {
             noAnswer(index);
         }
+        if (index < kMaxCommands) continue;
+        const bool polls = command.stage == Stage::AwaitPoll;
+        if ((polls || command.stage == Stage::Waiting) &&
+            nowMs - command.receivedMs >= kPingExpiryMs) {
+            if (polls) clearPoll(command.node);
+            finish(index, ZwaveStatus::Failed, ZwaveFailure::Busy);
+        }
+        if (command.stage == Stage::AwaitReport &&
+            nowMs - command.sinceMs >= kPollAnswerMs) {
+            finish(index, ZwaveStatus::Unknown);
+            return command.node;
+        }
     }
+    return 0;
 }
 
 const char* ZwaveControl::nextLine(const ZwaveDevices& devices,
@@ -526,9 +597,11 @@ const char* ZwaveControl::nextLine(const ZwaveDevices& devices,
     if (active_ != kNone) {
         return resend_ && !lineExpired(nowMs) ? line_ : nullptr;
     }
-    while (storage_->waitingCount > 0) {
-        if (runningCount() >= kMaxRunning) return nullptr;
-        const uint8_t index = storage_->waiting[0];
+    while (true) {
+        const uint8_t index = nextIndex(nowMs);
+        if (index == kNone) return nullptr;
+        const bool ping = index >= kMaxCommands;
+        if (!ping && runningCount() >= kMaxRunning) return nullptr;
         const Command& command = storage_->commands[index];
         // Checked again: the device may have changed or gone since.
         const ZwaveCheck check = buildZwaveSet(
@@ -539,24 +612,24 @@ const char* ZwaveControl::nextLine(const ZwaveDevices& devices,
         if (check == ZwaveCheck::NotReady || check == ZwaveCheck::Clock) {
             return nullptr;
         }
-        removeWaiting(0);
+        if (!ping) removeWaiting(0);
         finish(index, ZwaveStatus::Failed, failureFor(check));
     }
-    return nullptr;
 }
 
-void ZwaveControl::sent(uint32_t nowMs) {
-    if (storage_ == nullptr) return;
+uint8_t ZwaveControl::sent(uint32_t nowMs) {
+    if (storage_ == nullptr) return 0;
     lastSentMs_ = nowMs;
     if (active_ != kNone) {
         ++sends_;
         sendDamaged_ = false;
         resend_ = false;
-        return;
+        return 0;
     }
-    if (storage_->waitingCount == 0) return;
-    active_ = storage_->waiting[0];
-    removeWaiting(0);
+    active_ = nextIndex(nowMs);
+    if (active_ == kNone) return 0;
+    const bool ping = active_ >= kMaxCommands;
+    if (!ping) removeWaiting(0);
     sends_ = 1;
     damaged_ = 0;
     sendDamaged_ = false;
@@ -565,9 +638,11 @@ void ZwaveControl::sent(uint32_t nowMs) {
     firstSentMs_ = nowMs;
     Command& command = storage_->commands[active_];
     command.stage = Stage::AwaitAck;
+    command.sinceMs = nowMs;
     command.id = nextId_;
     advanceId(1);
     if (!command.retried) report(active_, ZwaveStatus::Sent);
+    return ping ? command.node : 0;
 }
 
 // ---- Answers ----
@@ -576,12 +651,12 @@ void ZwaveControl::sent(uint32_t nowMs) {
 void ZwaveControl::awaitResult(uint32_t nowMs) {
     Command& command = storage_->commands[active_];
     command.stage = Stage::AwaitResult;
-    command.sinceMs = nowMs;
+    if (active_ < kMaxCommands) command.sinceMs = nowMs;
     active_ = kNone;
 }
 
 uint8_t ZwaveControl::findId(uint16_t id) const {
-    for (uint8_t index = 0; index < kMaxCommands; ++index) {
+    for (uint8_t index = 0; index < kSlots; ++index) {
         const Command& command = storage_->commands[index];
         if (command.id == id && (command.stage == Stage::AwaitAck ||
                                  command.stage == Stage::AwaitResult)) {
@@ -591,25 +666,31 @@ uint8_t ZwaveControl::findId(uint16_t id) const {
     return kNone;
 }
 
-uint8_t ZwaveControl::applyReply(const ZwaveRecord& record, uint32_t nowMs) {
-    if (storage_ == nullptr) return 0;
+ZwaveControl::Outcome ZwaveControl::applyReply(const ZwaveRecord& record,
+                                               uint32_t nowMs) {
+    Outcome outcome{};
+    if (storage_ == nullptr) return outcome;
     const uint8_t index =
         record.reply.id == 0 ? kNone : findId(record.reply.id);
     if (record.type == ZwaveRecordType::Ack) {
-        uint8_t refused = 0;
         if (index != kNone && record.reply.reply == ZwaveReply::No &&
             record.reply.reason == ZwaveReason::Property &&
             storage_->commands[index].property == ZwaveProperty::Lock &&
             !storage_->commands[index].accepted) {
-            refused = storage_->commands[index].node;
+            outcome.refusedLock = storage_->commands[index].node;
         }
         applyAck(record.reply, nowMs);
-        return refused;
+        return outcome;
     }
     // Also right without an ack: that one may have been lost.
-    if (record.type != ZwaveRecordType::Result || index == kNone) return 0;
+    if (record.type != ZwaveRecordType::Result || index == kNone) {
+        return outcome;
+    }
     switch (record.reply.reply) {
         case ZwaveReply::Ok:
+            if (index >= kMaxCommands) {
+                outcome.answeredPing = storage_->commands[index].node;
+            }
             finish(index, ZwaveStatus::Done);
             break;
         case ZwaveReply::Time:
@@ -619,7 +700,7 @@ uint8_t ZwaveControl::applyReply(const ZwaveRecord& record, uint32_t nowMs) {
             finish(index, ZwaveStatus::Failed, ZwaveFailure::Device);
             break;
     }
-    return 0;
+    return outcome;
 }
 
 void ZwaveControl::applyAck(const ZwaveReplyRecord& reply, uint32_t nowMs) {
@@ -631,9 +712,9 @@ void ZwaveControl::applyAck(const ZwaveReplyRecord& reply, uint32_t nowMs) {
     if (reply.reply == ZwaveReply::Ok) {
         if (reply.id == 0) return;
         command.accepted = true;
-        command.sinceMs = nowMs;
+        if (index < kMaxCommands) command.sinceMs = nowMs;
         if (index == active_) awaitResult(nowMs);
-        report(index, ZwaveStatus::Accepted);
+        if (index < kMaxCommands) report(index, ZwaveStatus::Accepted);
         return;
     }
     if (reply.reason == ZwaveReason::Checksum) {
@@ -647,9 +728,9 @@ void ZwaveControl::applyAck(const ZwaveReplyRecord& reply, uint32_t nowMs) {
     }
     // Late for the repeat, and nothing was heard about the first one. A panel
     // that remembers it repeats that answer, so this one has restarted since,
-    // and may have run it before.
+    // and may have run it before. A ping did nothing either way.
     if (reply.reason == ZwaveReason::Late && index == active_ &&
-        damaged_ + 1 < sends_) {
+        index < kMaxCommands && damaged_ + 1 < sends_) {
         noAnswer(index);
         return;
     }
@@ -672,27 +753,40 @@ void ZwaveControl::applyDamaged() {
 }
 
 // The id was still in use from before a bridge restart, so nothing was done.
-// The command goes back to the front; its time keeps running.
+// The command goes back to the front; its time keeps running. So does a ping,
+// which waits longer than any other.
 void ZwaveControl::retryWithNewId() {
     Command& command = storage_->commands[active_];
     command.retried = true;
     command.stage = Stage::Waiting;
-    memmove(storage_->waiting + 1, storage_->waiting, storage_->waitingCount);
-    storage_->waiting[0] = active_;
-    ++storage_->waitingCount;
+    if (active_ < kMaxCommands) {
+        memmove(storage_->waiting + 1, storage_->waiting,
+                storage_->waitingCount);
+        storage_->waiting[0] = active_;
+        ++storage_->waitingCount;
+    }
     active_ = kNone;
     advanceId(kDuplicateIdSkip);
 }
 
-void ZwaveControl::panelLost() {
+uint8_t ZwaveControl::panelLost(ZwaveFailure reason) {
     memset(pollNodes_, 0, sizeof(pollNodes_));
-    if (storage_ == nullptr) return;
-    for (uint8_t index = 0; index < kMaxCommands; ++index) {
+    uint8_t pinged = 0;
+    if (storage_ == nullptr) return pinged;
+    for (uint8_t index = 0; index < kSlots; ++index) {
         const Stage stage = storage_->commands[index].stage;
-        if (stage == Stage::AwaitAck || stage == Stage::AwaitResult) {
+        const bool sent =
+            stage == Stage::AwaitAck || stage == Stage::AwaitResult;
+        if (index >= kMaxCommands) {
+            if (sent) pinged = storage_->commands[index].node;
+            if (stage != Stage::Free && stage != Stage::Ended) {
+                finish(index, ZwaveStatus::Failed, reason);
+            }
+        } else if (sent) {
             finish(index, ZwaveStatus::NoAnswer, ZwaveFailure::Restart);
         }
     }
+    return pinged;
 }
 
 void ZwaveControl::cancelWaiting() {
@@ -705,7 +799,7 @@ void ZwaveControl::cancelWaiting() {
 
 // Never sent again: the device may have acted. Its state tells.
 void ZwaveControl::noAnswer(uint8_t index) {
-    askState(storage_->commands[index].node);
+    if (index < kMaxCommands) askState(storage_->commands[index].node);
     finish(index, ZwaveStatus::NoAnswer);
 }
 
@@ -722,9 +816,37 @@ uint8_t ZwaveControl::pollNode() const {
     return 0;
 }
 
-void ZwaveControl::popPoll(uint8_t node) {
-    lastPolled_ = node;
+void ZwaveControl::clearPoll(uint8_t node) {
     pollNodes_[node / 8] &= static_cast<uint8_t>(~(1U << (node % 8)));
+}
+
+bool ZwaveControl::pollSent(uint8_t node, uint32_t nowMs) {
+    lastPolled_ = node;
+    clearPoll(node);
+    const uint8_t index = findPing(node);
+    if (index == kNone || storage_->commands[index].stage != Stage::AwaitPoll) {
+        return false;
+    }
+    storage_->commands[index].stage = Stage::AwaitReport;
+    storage_->commands[index].sinceMs = nowMs;
+    report(index, ZwaveStatus::Sent);
+    return true;
+}
+
+void ZwaveControl::dropPoll(uint8_t node) {
+    clearPoll(node);
+    const uint8_t index = findPing(node);
+    if (index != kNone && storage_->commands[index].stage == Stage::AwaitPoll) {
+        finish(index, ZwaveStatus::Failed, ZwaveFailure::Node);
+    }
+}
+
+void ZwaveControl::deviceReported(uint8_t node) {
+    const uint8_t index = findPing(node);
+    if (index != kNone &&
+        storage_->commands[index].stage == Stage::AwaitReport) {
+        finish(index, ZwaveStatus::Done);
+    }
 }
 
 // ---- Reports ----
@@ -740,10 +862,8 @@ void ZwaveControl::finish(uint8_t index, ZwaveStatus status,
 }
 
 void ZwaveControl::report(uint8_t index, ZwaveStatus status) {
-    constexpr uint16_t kCapacity = kMaxCommands * 3;
-    static_assert(kCapacity <= UINT8_MAX, "counts are 8 bits");
     const uint16_t position =
-        (storage_->firstReport + storage_->reportCount) % kCapacity;
+        (storage_->firstReport + storage_->reportCount) % kMaxReports;
     storage_->reports[position] = {index, status};
     ++storage_->reportCount;
 }
@@ -766,6 +886,6 @@ void ZwaveControl::popReport() {
         storage_->commands[entry.command] = Command{};
     }
     storage_->firstReport =
-        (storage_->firstReport + 1) % (kMaxCommands * 3);
+        (storage_->firstReport + 1) % kMaxReports;
     --storage_->reportCount;
 }

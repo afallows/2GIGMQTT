@@ -36,8 +36,9 @@ constexpr char kZwavePushOffCommand[] = "zwb_push 0";
 // Both leave the line empty unless the answer is Ok.
 ZwaveCheck buildZwavePoll(const ZwaveDevices& devices, uint8_t node,
                           char (&line)[kZwaveCommandSize]);
-// value is as in ZwaveStateRecord. A setpoint has to be a step of the
-// thermostat; rounding is up to the caller.
+// Every known device can be pinged, with channel 0 and value 1, if the panel
+// can. Otherwise value is as in ZwaveStateRecord. A setpoint has to be a step
+// of the thermostat; rounding is up to the caller.
 ZwaveCheck buildZwaveSet(const ZwaveDevices& devices, uint32_t nowMs,
                          uint16_t id, uint8_t node, uint8_t channel,
                          ZwaveProperty property, int16_t value,

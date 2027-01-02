@@ -685,11 +685,13 @@ static void testBrokerAway() {
           has(rig.topic("zwave/command_status"), "\"done\""));
 }
 
-static void testPing() {
+static void testPing(bool panelPing) {
     Rig rig;
+    rig.panel.ping = panelPing;
+    const string line = panelPing ? "zwb_set" : "zwb_poll";
     hostBroker.retained["base/test/zwave/ping"] = "{\"node\":5}";
     rig.start();
-    CHECK(rig.topic("zwave/ping").empty() && rig.count("zwb_poll") == 0);
+    CHECK(rig.topic("zwave/ping").empty() && rig.count(line) == 0);
     const auto pingAll = [&rig] {
         for (const int node : {5, 6, 7, 9, 14, 20, 30}) {
             rig.message("zwave/ping",
@@ -697,13 +699,19 @@ static void testPing() {
         }
     };
     size_t before = rig.sent.size();
-    rig.message("zwave/ping", "{\"node\":5}");
+    rig.message("zwave/ping", "{\"node\":5,\"request_id\":\"Ping-1\"}");
     rig.run(60000);
+    CHECK(rig.topic("zwave/ping_status") ==
+          string("{\"request_id\":\"Ping-1\",\"node\":5,\"status\":\"") +
+              (panelPing ? "answered" : "unknown") + "\",\"reason\":\"\"}");
+    CHECK(rig.statuses().empty());
     CHECK(rig.count("zwb_poll 5", before) == 1 &&
-          rig.count("zwb_get 5", before) == 1);
-    const uint32_t gap =
-        rig.sentAt("zwb_get 5", before) - rig.sentAt("zwb_poll 5", before);
-    CHECK(gap >= 5000 && gap < 20000);
+          rig.count("zwb_get 5", before) == (panelPing ? 0 : 1));
+    if (!panelPing) {
+        const uint32_t gap =
+            rig.sentAt("zwb_get 5", before) - rig.sentAt("zwb_poll 5", before);
+        CHECK(gap >= 5000 && gap < 20000);
+    }
 
     // A flood for a quarter of an hour: the polls and the list keep their
     // turns, and alarm and lock commands don't wait.
@@ -724,6 +732,7 @@ static void testPing() {
         }
         rig.run(1000);
     }
+    if (panelPing) CHECK(rig.panel.pinged.size() > 100);
     CHECK(rig.longestGap("zones", before) < 60000);
     CHECK(rig.longestGap("trouble_memory", before) < 60000);
     CHECK(rig.longestGap("panel_status", before) < 90000);
@@ -745,7 +754,22 @@ static void testPing() {
     CHECK(rig.at(before).line == "arm_flags 0 A00" &&
           rig.at(before + 1).line == "bypass 2" &&
           rig.at(before + 2).line == "disarm 0");
+
+    // Passthrough starts while one is under way.
+    rig.run(120000);
+    rig.panel.devices[6].answersPing = false;
+    before = rig.sent.size();
+    rig.message("zwave/ping", "{\"node\":6,\"request_id\":\"Ping-2\"}");
+    rig.runUntil([&] { return rig.count(line, before) == 1; }, 30000);
+    rig.run(1000);
+    rig.bridge.stopZwave();
+    rig.mqtt.setNetworkReady(false);
+    CHECK(rig.topic("zwave/ping_status") ==
+          "{\"request_id\":\"Ping-2\",\"node\":6,\"status\":\"failed\","
+          "\"reason\":\"unavailable\"}");
 }
+static void testBridgePing() { testPing(false); }
+static void testPanelPing() { testPing(true); }
 
 // The clock reads as negative from 2^31 ms on (24.8 days) and starts again at
 // 2^32. A timer that is not refreshed for that long must not stop anything.
@@ -890,7 +914,8 @@ int main() {
         {"alarm in list", testAlarmInList},
         {"polls under load", testPollsUnderLoad}, {"re-lock", testRelock},
         {"telnet", testTelnet}, {"passthrough", testPassthrough},
-        {"broker away", testBrokerAway}, {"ping", testPing},
+        {"broker away", testBrokerAway}, {"ping", testBridgePing},
+        {"panel ping", testPanelPing},
         {"long uptime", testLongUptime},
         {"quiet weeks", testQuietWeeks},
     };

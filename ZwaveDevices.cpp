@@ -169,47 +169,71 @@ bool ZwaveDevices::repeatList() {
     return true;
 }
 
-bool ZwaveDevices::ping(uint8_t node) {
+ZwaveDevice* ZwaveDevices::usedDevice(uint8_t node) const {
     const int slot = slotOf(node);
-    if (slot < 0 || !storage_->devices[slot].described) return false;
-    ZwaveDevice::Ping& ping = storage_->devices[slot].ping;
-    if (ping != ZwaveDevice::Ping::None) return false;
-    ping = ZwaveDevice::Ping::Asked;
-    return true;
+    return slot < 0 ? nullptr : &storage_->devices[slot];
+}
+
+void ZwaveDevices::requestGet(uint8_t node) {
+    ZwaveDevice* device = usedDevice(node);
+    if (device != nullptr) device->needsGet = true;
+}
+
+void ZwaveDevices::pingSent(uint8_t node, uint32_t nowMs) {
+    ZwaveDevice* device = usedDevice(node);
+    if (device == nullptr) return;
+    device->pinged = true;
+    device->pingMs = nowMs;
+}
+
+void ZwaveDevices::pingLeftOpen(uint8_t node) {
+    ZwaveDevice* device = usedDevice(node);
+    if (device != nullptr) device->pinged = device->pingOpen = true;
 }
 
 void ZwaveDevices::pollSent(uint8_t node, uint32_t nowMs) {
-    const int slot = slotOf(node);
-    if (slot < 0) return;
-    ZwaveDevice& device = storage_->devices[slot];
-    if (device.ping != ZwaveDevice::Ping::Asked) return;
-    device.ping = ZwaveDevice::Ping::Sent;
-    device.pingMs = nowMs;
+    ZwaveDevice* device = usedDevice(node);
+    if (device == nullptr) return;
+    device->polled = true;
+    device->pollMs = nowMs;
+    device->pollWanted = false;
 }
 
-void ZwaveDevices::checkPings(uint32_t nowMs) {
-    if (storage_ == nullptr) return;
-    for (ZwaveDevice& device : storage_->devices) {
-        if (device.ping < ZwaveDevice::Ping::Sent ||
-            nowMs - device.pingMs < kPingMs) {
-            continue;
+bool ZwaveDevices::pingedJustNow(uint8_t node) const {
+    const ZwaveDevice* device = usedDevice(node);
+    return device != nullptr && device->pinged;
+}
+
+void ZwaveDevices::pingAnswered(uint8_t node) {
+    ZwaveDevice* device = usedDevice(node);
+    if (device != nullptr && !device->polled) device->pollWanted = true;
+}
+
+uint8_t ZwaveDevices::nodeToPoll() const {
+    if (storage_ == nullptr) return 0;
+    for (const ZwaveDevice& device : storage_->devices) {
+        if (device.pollWanted && !device.polled &&
+            device.info.reachable != ZwaveReachable::No) {
+            return device.info.node;
         }
-        if (device.ping == ZwaveDevice::Ping::Sent) device.needsGet = true;
-        device.ping = ZwaveDevice::Ping::None;
     }
+    return 0;
 }
 
-void ZwaveDevices::clearPings() {
+void ZwaveDevices::checkTimes(uint32_t nowMs, uint32_t openPingMs) {
     if (storage_ == nullptr) return;
     for (ZwaveDevice& device : storage_->devices) {
-        device.ping = ZwaveDevice::Ping::None;
+        if (nowMs - device.pingMs >= (device.pingOpen ? openPingMs : kPingMs)) {
+            device.pinged = device.pingOpen = false;
+        }
+        if (nowMs - device.pollMs >= kPollIntervalMs) device.polled = false;
     }
 }
 
 void ZwaveDevices::refuseLock(uint8_t node) {
-    const int slot = slotOf(node);
-    if (slot < 0) return;
-    ZwaveDevice& device = storage_->devices[slot];
+    ZwaveDevice* found = usedDevice(node);
+    if (found == nullptr) return;
+    ZwaveDevice& device = *found;
     if (device.info.kind != ZwaveKind::Lock || device.refused) return;
     device.refused = true;
     device.refusedSecurity = device.info.security;
@@ -242,7 +266,7 @@ ZwaveDevices::Outcome ZwaveDevices::apply(const ZwaveRecord& record,
     }
     switch (record.type) {
         case ZwaveRecordType::Device:
-            return applyDevice(record.device, record.sequence);
+            return applyDevice(record.device, record.sequence, nowMs);
         case ZwaveRecordType::Capability:
             return applyCapability(record.capability, record.sequence);
         case ZwaveRecordType::State:
@@ -326,7 +350,11 @@ void ZwaveDevices::restart() {
     automaticLists_ = 0;
     completeLists_ = 0;
     clearMissed();
-    for (ZwaveDevice& device : storage_->devices) device.refused = false;
+    for (ZwaveDevice& device : storage_->devices) {
+        device.refused = false;
+        device.pollWanted = false;
+        device.pinged = device.pingOpen = false;
+    }
 }
 
 ZwaveDevices::Outcome ZwaveDevices::applyEnd(const ZwaveEndRecord& end,
@@ -394,9 +422,6 @@ ZwaveDevice* ZwaveDevices::deviceFor(uint8_t node, bool create) {
     ZwaveDevice& device = storage_->devices[slot];
     device.heard = true;
     device.missedLists = 0;
-    if (device.ping == ZwaveDevice::Ping::Sent) {
-        device.ping = ZwaveDevice::Ping::Answered;
-    }
     return &device;
 }
 
@@ -446,7 +471,7 @@ ZwaveDevices::Outcome ZwaveDevices::reject() {
 }
 
 ZwaveDevices::Outcome ZwaveDevices::applyDevice(
-    const ZwaveDeviceRecord& record, uint16_t sequence) {
+    const ZwaveDeviceRecord& record, uint16_t sequence, uint32_t nowMs) {
     ZwaveDeviceRecord info = record;
     const bool requested = belongsToRequest(info.node, sequence);
     if (requested) ++received_;
@@ -471,6 +496,14 @@ ZwaveDevices::Outcome ZwaveDevices::applyDevice(
     const bool reachableChanged =
         fresh || device.info.reachable != info.reachable;
     const bool configChanged = fresh || !sameConfig(device.info, info);
+    // The first list after a start says nothing about what happened before.
+    // A poll that was sent moments ago is the one that brought it back.
+    if (!fresh && listKnown_ &&
+        device.info.reachable == ZwaveReachable::No &&
+        info.reachable == ZwaveReachable::Yes &&
+        !(device.polled && nowMs - device.pollMs < kPingMs)) {
+        device.pollWanted = true;
+    }
     device.info = info;
     device.described = true;
     // The values follow in a list or get, but not after a pushed dev record.

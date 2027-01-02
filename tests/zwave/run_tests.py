@@ -7,6 +7,7 @@ CRC, so the C++ code is never checked against itself.
 """
 
 import binascii
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -69,7 +70,7 @@ def compile_command(
         " /D_CRT_SECURE_NO_WARNINGS"
         f' /I"{ROOT}" /I"{include}" /Fe:{name}.exe '
         + " ".join(f'"{source}"' for source in sources)
-        + " || exit /b 1\n"
+        + f" && .\\{name}.exe\n"
     )
 
 
@@ -86,38 +87,58 @@ def check_payloads(path: Path) -> None:
     print(f"{len(lines)} different payloads are valid JSON")
 
 
+def build_and_run(build: Path, vcvars: Path, command: str) -> tuple[int, str]:
+    """Every part has its own directory, as they share object names."""
+    build.mkdir()
+    script = build / "build.bat"
+    # The sanitizer's DLL is only on the path inside this environment, so the
+    # same script also runs the tests.
+    script.write_text(
+        f'@echo off\ncall "{vcvars}" >nul 2>nul || exit /b 1\n{command}',
+        encoding="mbcs",
+    )
+    result = subprocess.run(
+        ["cmd", "/c", str(script)], cwd=build, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, errors="replace",
+    )
+    return result.returncode, result.stdout
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="zwave_tests_") as name:
-        build = Path(name)
-        write_vectors(build / "zwave_vectors.h")
+        root = Path(name)
+        write_vectors(root / "zwave_vectors.h")
         sources = [ROOT / source for source in SOURCES]
         service = [ROOT / source for source in SERVICE_SOURCES]
-        script = build / "build.bat"
-        # The sanitizer's DLL is only on the path inside this environment, so
-        # the same script also runs the tests.
-        script.write_text(
-            "@echo off\n"
-            f'call "{find_vcvars()}" >nul 2>nul || exit /b 1\n'
-            + compile_command("test_zwave", [TEST_SOURCE, *sources], build)
-            + compile_command(
-                "test_service", [SERVICE_TEST, *sources, *service], build
-            )
-            + compile_command(
+        bridge = [ROOT / source for source in BRIDGE_SOURCES]
+        commands = {
+            "zwave": compile_command(
+                "test_zwave", [TEST_SOURCE, *sources], root
+            ),
+            "service": compile_command(
+                "test_service", [SERVICE_TEST, *sources, *service], root
+            ),
+            "bridge": compile_command(
                 "test_bridge",
-                [BRIDGE_TEST, *sources, *service,
-                 *(ROOT / source for source in BRIDGE_SOURCES)],
+                [BRIDGE_TEST, *sources, *service, *bridge],
                 HERE / "host",
                 "/W3 /wd4267",
-            )
-            + ".\\test_zwave.exe || exit /b 1\n"
-            ".\\test_service.exe || exit /b 1\n"
-            ".\\test_bridge.exe\n",
-            encoding="mbcs",
-        )
-        result = subprocess.run(["cmd", "/c", str(script)], cwd=build).returncode
-        if result == 0:
-            check_payloads(build / "payloads.txt")
-        return result
+            ),
+        }
+        vcvars = find_vcvars()
+        failed = 0
+        with ThreadPoolExecutor() as pool:
+            parts = [
+                pool.submit(build_and_run, root / part, vcvars, command)
+                for part, command in commands.items()
+            ]
+            for part in parts:
+                code, output = part.result()
+                print(output, end="", flush=True)
+                failed += code != 0
+        if not failed:
+            check_payloads(root / "service" / "payloads.txt")
+        return 1 if failed else 0
 
 
 if __name__ == "__main__":

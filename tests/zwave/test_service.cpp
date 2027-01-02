@@ -151,6 +151,16 @@ struct Rig {
     void request(const string& json) {
         service.request(json.data(), json.size(), now);
     }
+    void ping(const string& id, int node) {
+        pingText("{\"node\":" + std::to_string(node) + ",\"request_id\":\"" +
+                 id + "\"}");
+    }
+    void pingText(const string& json) {
+        service.request(json.data(), json.size(), now, true);
+    }
+    string pingStory(const string& id) const {
+        return story(id, "zwave/ping_status");
+    }
     void command(const string& id, int node, int channel,
                  const string& property, const string& value) {
         request("{\"node\":" + std::to_string(node) +
@@ -159,10 +169,11 @@ struct Rig {
                 "\"}");
     }
     // All statuses of a request, such as "sent accepted done".
-    string story(const string& id) const {
+    string story(const string& id,
+                 const string& topic = "zwave/command_status") const {
         string found;
         for (const Published& entry : log) {
-            if (entry.topic != "zwave/command_status" ||
+            if (entry.topic != topic ||
                 !has(entry.payload, "\"request_id\":\"" + id + "\"")) {
                 continue;
             }
@@ -184,6 +195,9 @@ struct Rig {
             if (has(sent[index].line, part)) ++total;
         }
         return total;
+    }
+    string at(size_t index) const {
+        return index < sent.size() ? sent[index].line : "nothing";
     }
     // Exactly this line.
     int lines(const string& line, size_t from = 0) const {
@@ -1129,17 +1143,12 @@ static void testPing() {
     rig.panel.build = 20011;
     rig.panel.devices[14].present = true;
     rig.start();
-    const auto ping = [&rig](const string& json) {
-        rig.service.ping(json.data(), json.size());
-    };
-    const auto pingNode = [&ping](int node) {
-        ping("{\"node\":" + std::to_string(node) + "}");
-    };
+    const auto pingNode = [&rig](int node) { rig.ping("x", node); };
 
     // Silence: one poll, one get about five seconds later, and that is all.
     size_t before = rig.sent.size();
     for (int index = 0; index < 48; ++index) {
-        pingNode(5);
+        rig.ping("a" + std::to_string(index), 5);
         rig.run(100);
     }
     CHECK(rig.sent.size() == before + 1);
@@ -1150,15 +1159,22 @@ static void testPing() {
     const uint32_t gap = rig.sent[before + 1].at - rig.sent[before].at;
     CHECK(gap >= 5000 && gap < 5100);
     CHECK(rig.topic("zwave/005/availability") == "online");
+    // What the get read is no answer.
+    CHECK(rig.pingStory("a0") == "sent unknown");
+    for (int index = 1; index < 48; ++index) {
+        CHECK(rig.pingStory("a" + std::to_string(index)) == "failed:busy");
+    }
 
     // A device that was marked as failed answers: no get.
     CHECK(rig.topic("zwave/014/availability") == "offline");
     before = rig.sent.size();
-    pingNode(14);
+    rig.ping("b", 14);
     rig.run(4000);
-    pingNode(14);
+    CHECK(rig.pingStory("b") == "sent answered");
+    rig.ping("c", 14);
     CHECK(rig.topic("zwave/014/availability") == "online");
     rig.run(2000);
+    CHECK(rig.pingStory("c") == "failed:busy");
     CHECK(rig.sent.size() == before + 1);
     // Later it may be asked again.
     pingNode(14);
@@ -1167,18 +1183,30 @@ static void testPing() {
           rig.sent.size() == before + 2);
 
     before = rig.sent.size();
+    rig.log.clear();
     for (const char* json :
          {"", "5", "{}", "{\"node\":7}", "{\"node\":0}", "{\"node\":233}",
           "{\"node\":-5}", "{\"node\":5.5}", "{\"node\":\"5\"}",
           "{\"node\":261}", "{\"node\":5,\"node\":5}",
-          "{\"node\":5,\"channel\":0}", "{\"Node\":5}", "{\"node\":5} x",
+          "{\"node\":5,\"channel\":0}",
+          "{\"node\":5,\"property\":\"ping\"}", "{\"node\":5,\"value\":1}",
+          "{\"node\":5,\"request_id\":\"a b\"}",
+          "{\"Node\":5}", "{\"node\":5} x",
           "{\"node\":5", "{\"node\":null}", "{\"node\":4294967301}",
           "{\"node\":5,}", "[{\"node\":5}]"}) {
-        ping(json);
+        rig.pingText(json);
     }
-    ping("{\"node\":5" + string(300, ' ') + "}");
+    rig.pingText("{\"node\":5" + string(300, ' ') + "}");
     rig.run(20000);
     CHECK(rig.sent.size() == before);
+    // One answer each, but none for the empty message.
+    CHECK(rig.log.size() == 22);
+    for (const Rig::Published& entry : rig.log) {
+        CHECK(entry.topic == "zwave/ping_status");
+        CHECK(has(entry.payload, "\"status\":\"failed\",\"reason\":\"invalid\"")
+                  ? has(entry.payload, "{\"request_id\":\"\",\"node\":0,")
+                  : has(entry.payload, "\"reason\":\"node\""));
+    }
 
     // Between the pages of a list. The list still ends, and removes nothing.
     const uint32_t lists = rig.service.devices().listCount();
@@ -1220,16 +1248,19 @@ static void testPing() {
     // Nothing is kept for later.
     before = rig.sent.size();
     rig.busy = true;
-    pingNode(5);
+    rig.ping("d", 5);
     rig.run(1000);
     rig.link(ZwaveLink::Locked);
-    pingNode(6);
+    rig.ping("e", 6);
     rig.busy = false;
     rig.link(ZwaveLink::Open);
     rig.run(100);
     CHECK(!rig.available());
-    pingNode(6);
+    rig.ping("f", 6);
     rig.run(90000);
+    for (const char* id : {"d", "e", "f"}) {
+        CHECK(rig.pingStory(id) == "failed:unavailable");
+    }
     CHECK(rig.available());
     CHECK(rig.count("zwb_poll", before) == 0);
     // Nor does one that was lost that way stop the next.
@@ -1242,9 +1273,402 @@ static void testPing() {
     shown.panel.control = false;
     shown.start();
     before = shown.sent.size();
-    shown.service.ping("{\"node\":5}", 10);
+    shown.ping("a", 5);
     shown.run(20000);
     CHECK(shown.sent.size() == before);
+    CHECK(shown.pingStory("a") == "failed:unsupported");
+}
+
+// A panel that pings by itself, with the same message as for a command.
+static void testPanelPing() {
+    Rig rig;
+    rig.panel.build = 20011;
+    rig.panel.ping = true;
+    rig.panel.devices[6].controllable = 0;
+    rig.panel.devices[9].refusesAll = true;
+    rig.panel.devices[30].answersPing = false;
+    rig.start();
+    size_t before = rig.sent.size();
+    rig.ping("a", 5);
+    rig.run(100);
+    CHECK(rig.sent.size() == before + 1 &&
+          has(rig.sent[before].line, " 5 0 ping 1 "));
+    // While it runs, and for five seconds after it was sent.
+    rig.ping("b", 5);
+    rig.run(4800);
+    CHECK(rig.pingStory("a") == "sent answered");
+    rig.ping("c", 5);
+    rig.run(60000);
+    CHECK(rig.pingStory("b") == "failed:busy" &&
+          rig.pingStory("c") == "failed:busy");
+    CHECK(rig.sent.size() == before + 2 &&
+          rig.sent[before + 1].line == "zwb_poll 5");
+
+    // Every kind of device, whatever it can do. The one that comes back is
+    // asked for its state once, not twice.
+    CHECK(rig.topic("zwave/014/availability") == "offline");
+    before = rig.sent.size();
+    for (const int node : {6, 9, 14, 20, 30, 7}) {
+        rig.ping("n" + std::to_string(node), node);
+    }
+    rig.run(200000);
+    for (const int node : {6, 9, 14, 20}) {
+        const string text = std::to_string(node);
+        CHECK(rig.pingStory("n" + text) == "sent answered");
+        CHECK(rig.lines("zwb_poll " + text, before) == 1);
+    }
+    CHECK(rig.topic("zwave/014/availability") == "online");
+    CHECK(rig.pingStory("n30") == "sent no_answer");
+    CHECK(rig.topic("zwave/030/availability") == "online");
+    CHECK(rig.lines("zwb_poll 30", before) == 0);
+    CHECK(rig.pingStory("n7") == "failed:node");
+    CHECK(rig.count("zwb_get", before) == 0 && rig.panel.pinged.size() == 6);
+
+    const auto outcome = [&rig](const string& id, int node) {
+        rig.ping(id, node);
+        rig.run(45000);
+        return rig.pingStory(id);
+    };
+    // A refusal says nothing about whether the lock can be controlled.
+    rig.panel.refusal = "prop";
+    CHECK(outcome("prop", 9) == "sent failed:property");
+    CHECK(has(rig.topic("zwave/009/config"), "\"controllable\":true"));
+    rig.panel.refusal = "busy";
+    CHECK(outcome("busy", 5) == "sent failed:busy");
+    rig.panel.refusal.clear();
+    rig.panel.resultWord = "fail";
+    CHECK(outcome("fail", 5) == "sent failed:device");
+    rig.panel.resultWord = "ok";
+    rig.panel.neverAct = true;
+    CHECK(outcome("never", 5) == "sent no_answer");
+    rig.panel.neverAct = false;
+    rig.panel.damageCommands = 2;
+    CHECK(outcome("damage", 5) == "sent failed:damaged");
+    rig.panel.refuseIds = 1;
+    CHECK(outcome("id", 5) == "sent answered");
+    rig.panel.loseAcks = 1;
+    const size_t count = rig.panel.pinged.size();
+    CHECK(outcome("ack", 5) == "sent answered");
+    CHECK(rig.panel.pinged.size() == count + 1);
+
+    // It is no property of zwave/set, and never shows up in its answers.
+    CHECK(rig.story("a") == "" && !has(rig.topic("zwave/005/state"), "ping"));
+    rig.command("set", 5, 0, "ping", "1");
+    rig.run(1000);
+    CHECK(rig.story("set") == "failed:property" && rig.pingStory("set") == "");
+
+    // Not sent any more after a minute.
+    before = rig.sent.size();
+    rig.busy = true;
+    rig.ping("late", 5);
+    rig.run(61000);
+    rig.busy = false;
+    rig.run(20000);
+    CHECK(rig.pingStory("late") == "failed:busy");
+    CHECK(rig.count("ping", before) == 0);
+}
+
+// The result of a ping can't be trusted when another one to the same device
+// overlaps it, so that waits for the first to end, or for the time by which the
+// panel must be done.
+static void testPingOverlap() {
+    const auto start = [](Rig& rig) {
+        rig.panel.build = 20011;
+        rig.panel.ping = true;
+        rig.start();
+    };
+    // The result comes late, after the time that other commands get.
+    Rig late;
+    start(late);
+    late.panel.resultDelayMs = 34000;
+    late.ping("a", 5);
+    late.run(33000);
+    late.ping("b", 5);
+    late.ping("c", 6);
+    late.run(2000);
+    CHECK(late.pingStory("a") == "sent answered" &&
+          late.pingStory("b") == "failed:busy");
+    late.panel.resultDelayMs = 300;
+    late.ping("d", 5);
+    late.run(60000);
+    CHECK(late.pingStory("d") == "sent answered" &&
+          late.pingStory("c") == "sent answered");
+    CHECK(late.panel.overlappingPings == 0);
+
+    // Both acks are lost, and then the result as well; or there is none.
+    for (const bool lost : {true, false}) {
+        Rig rig;
+        start(rig);
+        rig.panel.loseAcks = lost ? 2 : 0;
+        rig.panel.loseResults = lost ? 2 : 0;  // The repeat brings it again.
+        rig.panel.neverAct = !lost;
+        const size_t before = rig.sent.size();
+        rig.ping("a", 5);
+        rig.run(39000);
+        CHECK(rig.pingStory("a") == "sent");
+        CHECK(rig.count(" ping ", before) == (lost ? 2 : 1));
+        CHECK(!lost || rig.sent[before].line == rig.sent[before + 1].line);
+        CHECK(rig.panel.pinged.size() == (lost ? 1u : 0u));
+        rig.ping("b", 5);
+        rig.run(2000);
+        CHECK(rig.pingStory("a") == "sent no_answer" &&
+              rig.pingStory("b") == "failed:busy");
+        rig.panel.neverAct = false;
+        rig.ping("c", 5);
+        rig.run(5000);
+        CHECK(rig.pingStory("c") == "sent answered");
+        CHECK(rig.panel.overlappingPings == 0);
+        CHECK(rig.topic("zwave/005/availability") == "online");
+    }
+
+    // A break of the link ends the ping here, but not in the panel. Only a
+    // restart does both.
+    for (const bool restart : {false, true}) {
+        Rig rig;
+        start(rig);
+        rig.panel.neverAct = true;
+        rig.ping("a", 5);
+        rig.run(1000);
+        const uint32_t sentAt = rig.now;
+        if (restart) rig.panel.restart(rig.now);
+        rig.link(ZwaveLink::Locked);
+        rig.link(ZwaveLink::Open);
+        rig.panel.neverAct = false;
+        rig.run(100);
+        CHECK(rig.pingStory("a") == "sent failed:unavailable");
+        CHECK(rig.runUntil([&rig] { return rig.available(); }, 38000));
+        rig.ping("b", 5);
+        rig.ping("other", 6);
+        rig.run(1000);
+        CHECK(rig.pingStory("b") == (restart ? "sent answered" : "failed:busy"));
+        CHECK(rig.now - sentAt < 38000);
+        rig.run(40000);
+        rig.ping("c", 5);
+        rig.run(20000);
+        CHECK(rig.pingStory("c") == "sent answered" &&
+              rig.pingStory("other") == "sent answered");
+        CHECK(rig.panel.overlappingPings == 0);
+    }
+}
+
+// One end for each ping, whatever happens to the panel or the link.
+static void testPingEnds() {
+    for (const bool panelPing : {false, true}) {
+        for (int event = 0; event < 4; ++event) {
+            Rig rig;
+            rig.panel.ping = panelPing;
+            rig.panel.devices[5].answersPing = false;
+            rig.start();
+            rig.ping("sent", 5);
+            rig.run(1000);
+            rig.busy = true;
+            rig.ping("waiting", 6);
+            rig.run(100);
+            if (event == 0) {
+                rig.panel.restart(rig.now);
+                rig.panel.hello(rig.now + 50);
+                rig.run(200);
+            } else if (event == 1) {
+                // Only the next list tells, and it answers for a new panel.
+                rig.panel.restart(rig.now);
+                rig.panel.ping = !panelPing;
+                rig.busy = false;
+                rig.run(700000);
+            } else {
+                rig.link(event == 2 ? ZwaveLink::Locked : ZwaveLink::Off);
+                ZwavePublisher::Message message;
+                while (rig.publisher.nextFarewell(rig.service, message)) {
+                    rig.record(message);
+                    rig.publisher.published(rig.service, rig.now);
+                }
+            }
+            const string sent = rig.pingStory("sent");
+            const string waiting = rig.pingStory("waiting");
+            if (event != 1) {
+                const string reason =
+                    event == 0 ? "failed:restart" : "failed:unavailable";
+                CHECK(sent == "sent " + reason && waiting == reason);
+            } else {
+                CHECK(has(sent, panelPing ? "sent no_answer" : "sent unknown"));
+                CHECK(!waiting.empty());
+            }
+            const size_t before = rig.sent.size();
+            rig.busy = false;
+            rig.link(ZwaveLink::Open);
+            rig.run(60000);
+            CHECK(rig.pingStory("sent") == sent &&
+                  rig.pingStory("waiting") == waiting);
+            CHECK(rig.count(" ping ", before) == 0 &&
+                  rig.count("zwb_poll", before) == 0);
+            rig.ping("next", 6);
+            rig.run(20000);
+            CHECK(rig.pingStory("next") == (rig.panel.ping ? "sent answered"
+                                                           : "sent unknown"));
+        }
+    }
+    Rig gone;
+    gone.start();
+    gone.busy = true;
+    gone.ping("gone", 5);
+    gone.panel.remove(5, gone.now);
+    gone.run(1000);
+    gone.busy = false;
+    gone.run(10000);
+    CHECK(gone.pingStory("gone") == "failed:node");
+}
+
+// Far more pings than fit, to devices that don't answer.
+static void testPingFlood() {
+    for (const bool panelPing : {false, true}) {
+        Rig rig;
+        rig.panel.ping = panelPing;
+        for (auto& device : rig.panel.devices) device.second.answersPing = false;
+        rig.start();
+        for (int index = 0; index < 300; ++index) {
+            rig.ping("x", index % 40);
+        }
+        rig.run(1500);
+        const size_t before = rig.sent.size();
+        for (int index = 0; index < 20; ++index) {
+            rig.command("l" + std::to_string(index), 5, 0, "on",
+                        index % 2 == 0 ? "true" : "false");
+            for (int node = 1; node < 40; ++node) rig.ping("x", node);
+        }
+        rig.command("door", 9, 0, "lock", "\"unlocked\"");
+        rig.run(1200);
+        CHECK(has(rig.at(before), " 9 0 lock unlocked "));
+        for (int second = 0; second < 40; ++second) {
+            for (int node = 1; node < 40; ++node) rig.ping("x", node);
+            rig.run(1000);
+        }
+        CHECK(rig.story("door") == "sent accepted done");
+        for (int index = 0; index < 20; ++index) {
+            CHECK(rig.story("l" + std::to_string(index)) ==
+                  "sent accepted done");
+            CHECK(has(rig.at(before + 1 + index), " 5 0 on "));
+        }
+        CHECK(rig.panel.operated == 21 && rig.panel.overlappingPings == 0);
+        // The panel has one at a time.
+        uint32_t last = 0;
+        for (const Rig::Sent& sent : rig.sent) {
+            if (!has(sent.line, " ping ")) continue;
+            CHECK(last == 0 || sent.at - last >= 10000);
+            last = sent.at;
+        }
+        CHECK((last != 0) == panelPing);
+        rig.run(100000);
+        rig.log.clear();
+        rig.ping("end", 6);
+        rig.run(20000);
+        CHECK(rig.pingStory("end") ==
+              (panelPing ? "sent no_answer" : "sent unknown"));
+    }
+}
+
+static void testPingDetails() {
+    // A record without a number is only read from the panel, as for someone
+    // who types zwb_get meanwhile.
+    for (const bool pushed : {false, true}) {
+        Rig rig;
+        rig.start();
+        rig.ping("a", 5);
+        rig.run(1000);
+        if (pushed) {
+            rig.panel.change(5, 0, "on", "0", rig.now);
+        } else {
+            rig.panel.say(rig.now, simRecord("t=st n=5 c=0 p=on val=1 src=rep"));
+        }
+        rig.run(10000);
+        CHECK(rig.pingStory("a") ==
+              (pushed ? "sent answered" : "sent unknown"));
+    }
+
+    // The poll that brought a device back is not followed by another.
+    Rig back;
+    back.panel.build = 20011;
+    back.panel.devices[14].present = true;
+    back.start();
+    back.ping("a", 14);
+    back.run(130000);
+    CHECK(back.topic("zwave/014/availability") == "online");
+    CHECK(back.count("zwb_poll") == 1);
+
+    // Nothing was heard about the first copy, and the repeat was too late.
+    Rig late;
+    late.panel.ping = true;
+    late.panel.loseAcks = 2;
+    late.panel.neverAct = true;
+    late.start();
+    late.ping("a", 5);
+    CHECK(late.runUntil([&late] { return late.count(" ping ") == 2; }, 9000));
+    late.run(500);
+    late.panel.say(late.now, simRecord("t=ack id=" +
+                                       simSplit(late.sent.back().line)[1] +
+                                       " r=no e=late"));
+    late.run(1000);
+    CHECK(late.pingStory("a") == "sent failed:late");
+}
+
+static void testComesBack() {
+    Rig rig;
+    rig.panel.build = 20011;
+    const auto mark = [&rig](int node, int ok) {
+        rig.panel.devices[node].ok = ok;
+        rig.panel.announce(node, rig.now);
+    };
+    rig.start();
+    CHECK(rig.count("zwb_poll") == 0);
+    size_t before = rig.sent.size();
+    mark(14, 1);
+    rig.run(60000);
+    CHECK(rig.sent.size() == before + 1 &&
+          rig.sent[before].line == "zwb_poll 14");
+    // Going away is no reason.
+    mark(14, 0);
+    rig.run(70000);
+    CHECK(rig.sent.size() == before + 1);
+
+    // Coming and going: at most one a minute, and one after the last time.
+    before = rig.sent.size();
+    for (int index = 0; index < 60; ++index) {
+        mark(14, 1);
+        rig.run(5000);
+        mark(14, 0);
+        rig.run(5000);
+    }
+    mark(14, 1);
+    rig.run(70000);
+    const int polls = rig.lines("zwb_poll 14", before);
+    CHECK(polls >= 8 && polls <= 12);
+    uint32_t last = 0;
+    for (size_t index = before; index < rig.sent.size(); ++index) {
+        if (rig.sent[index].line != "zwb_poll 14") continue;
+        CHECK(last == 0 || rig.sent[index].at - last >= 60000);
+        last = rig.sent[index].at;
+    }
+    before = rig.sent.size();
+    rig.run(300000);
+    CHECK(rig.lines("zwb_poll 14", before) == 0);
+
+    // Only a regular list shows it, as when the pushed record was lost.
+    rig.panel.devices[5].ok = 0;
+    rig.run(620000);
+    CHECK(rig.topic("zwave/005/availability") == "offline");
+    before = rig.sent.size();
+    rig.panel.devices[5].ok = 1;
+    rig.run(660000);
+    CHECK(rig.lines("zwb_poll 5", before) == 1);
+
+    // The first list after a panel restart is no such change.
+    mark(6, 0);
+    rig.run(70000);
+    before = rig.sent.size();
+    rig.panel.restart(rig.now);
+    rig.panel.devices[6].ok = 1;
+    rig.panel.hello(rig.now + 50);
+    rig.run(120000);
+    CHECK(rig.topic("zwave/006/availability") == "online");
+    CHECK(rig.count("zwb_poll", before) == 0);
 }
 
 // The panel decides what it does with a device it has marked as failed.
@@ -1408,13 +1832,17 @@ static void testWrap() {
 // Random faults for a long time. Whatever happens, every command ends once.
 static void testChaos() {
     int commandsRun = 0;
+    int pingsAnswered = 0;
     for (unsigned seed = 1; seed <= 12; ++seed) {
         srand(seed);
         Rig rig(seed * 977);
+        rig.panel.ping = seed % 2 == 0;
+        rig.panel.build = seed % 4 < 2 ? 20010 : 20011;
         rig.start();
         int commands = 0;
+        int pings = 0;
         for (int turn = 0; turn < 400; ++turn) {
-            switch (rand() % 17) {
+            switch (rand() % 21) {
                 case 0: rig.panel.loseAcks = rand() % 3; break;
                 case 1: rig.panel.loseResults = rand() % 3; break;
                 case 2: rig.panel.damageCommands = rand() % 3; break;
@@ -1454,6 +1882,20 @@ static void testChaos() {
                 case 10:
                     rig.panel.answerDamageTwice = rand() % 2 == 0;
                     break;
+                case 17: case 18: case 19: {
+                    static const int nodes[] = {5, 9, 14, 20, 7};
+                    rig.ping("p" + std::to_string(pings++), nodes[rand() % 5]);
+                    break;
+                }
+                case 20: {
+                    // Kept apart from the others: 20010 refuses what is away.
+                    SimDevice& box = rig.panel.devices[20];
+                    box.answersPing = rand() % 2 == 0;
+                    box.present = rand() % 2 == 0;
+                    box.ok = rand() % 2;
+                    rig.panel.announce(20, rig.now);
+                    break;
+                }
                 case 11: case 12:
                     rig.command("c" + std::to_string(commands++), 5, 0, "on",
                                 rand() % 2 == 0 ? "true" : "false");
@@ -1471,7 +1913,21 @@ static void testChaos() {
         rig.panel.loseAcks = rig.panel.loseResults = 0;
         rig.panel.damageCommands = rig.panel.loseRecords = 0;
         rig.run(1300000);  // Two regular lists.
-        CHECK(rig.service.control().droppedCount() == 0);
+        uint32_t lost = 0;
+        for (int index = 0; index < pings; ++index) {
+            const string id = "p" + std::to_string(index);
+            const string story = rig.pingStory(id);
+            int ends = 0;
+            for (const char* word :
+                 {"answered", "failed", "no_answer", "unknown"}) {
+                if (has(story, word)) ++ends;
+            }
+            CHECK(ends <= 1 && rig.story(id).empty());
+            if (ends == 0) ++lost;
+            pingsAnswered += has(story, "answered");
+        }
+        // Only pings can be lost, when the broker is away for long.
+        CHECK(rig.service.control().droppedCount() == lost && lost < 10);
         for (int index = 0; index < commands; ++index) {
             const string story = rig.story("c" + std::to_string(index));
             int ends = 0;
@@ -1479,14 +1935,19 @@ static void testChaos() {
                 if (has(story, word)) ++ends;
             }
             CHECK(ends == 1);
-            CHECK(!has(story, "sent failed:un"));
+            // Back in the queue for a new id when the link closed.
+            bool again = false;
+            for (const string& used : rig.ids["c" + std::to_string(index)]) {
+                again |= rig.panel.duplicates.count(used) != 0;
+            }
+            CHECK(again || !has(story, "sent failed:un"));
             const int ran = rig.ran("c" + std::to_string(index));
             CHECK(ran <= 1);
             CHECK(ran == 1 || !has(story, "done"));
             CHECK(ran == 0 || (!has(story, "failed") && !has(story, "expired")));
             commandsRun += ran;
         }
-        CHECK(rig.available());
+        CHECK(rig.available() && rig.panel.overlappingPings == 0);
         for (const auto& device : rig.panel.devices) {
             char topic[32];
             snprintf(topic, sizeof(topic), "zwave/%03d/state", device.first);
@@ -1500,7 +1961,7 @@ static void testChaos() {
                   rig.panel.devices[5].values[0].value == "1" ? "true"
                                                               : "false"));
     }
-    CHECK(commandsRun > 500);
+    CHECK(commandsRun > 500 && pingsAnswered > 50);
 }
 
 int main() {
@@ -1525,6 +1986,10 @@ int main() {
         {"odd device", testOddDevice}, {"clock", testClock},
         {"lock first", testLockFirst},
         {"reads under load", testReadsUnderLoad}, {"ping", testPing},
+        {"panel ping", testPanelPing}, {"ping overlap", testPingOverlap},
+        {"ping ends", testPingEnds},
+        {"ping flood", testPingFlood}, {"ping details", testPingDetails},
+        {"comes back", testComesBack},
         {"failed device", testFailedDevice},
         {"refused lock", testRefusedLock}, {"wrap", testWrap},
         {"chaos", testChaos},

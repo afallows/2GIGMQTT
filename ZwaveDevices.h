@@ -31,8 +31,12 @@ struct ZwaveDevice {
     // lock that was added without encryption.
     bool refused;
     ZwaveSecurity refusedSecurity;
-    enum class Ping : uint8_t { None, Asked, Sent, Answered } ping;
-    uint32_t pingMs;  // When it was sent.
+    bool pinged;      // pingMs holds a time, not long ago.
+    bool pingOpen;    // The panel may still be busy with that one.
+    bool polled;      // The same for pollMs.
+    bool pollWanted;  // It is back, or it answered a ping.
+    uint32_t pingMs;
+    uint32_t pollMs;
 };
 
 struct ZwaveValue {
@@ -75,8 +79,11 @@ class ZwaveDevices {
     static constexpr uint8_t kMaxValues = 160;
     static constexpr uint8_t kMaxCapabilities = 32;
     static constexpr uint8_t kMaxQueuedTransitions = 32;
-    // How long a pinged device gets to answer, and other pings are ignored.
+    // A device isn't pinged again in this time.
     static constexpr uint32_t kPingMs = 5000;
+    // Nor asked for its state, unless someone wants that. It uses radio and
+    // batteries, and a device at the edge of its range comes and goes.
+    static constexpr uint32_t kPollIntervalMs = 60000;
     // Silence after which a command counts as unanswered. A page takes about
     // a second.
     static constexpr uint32_t kAnswerTimeoutMs = 5000;
@@ -121,12 +128,21 @@ class ZwaveDevices {
     // Reads everything again; for the regular list every ten minutes.
     void requestList();
 
-    // A ping is a zwb_poll someone asked for. False when it has to be ignored.
-    // A device that stays silent after it is read once from the panel.
-    bool ping(uint8_t node);
+    // Reads this device again, as far as the panel knows it.
+    void requestGet(uint8_t node);
+
+    void pingSent(uint8_t node, uint32_t nowMs);
+    // Its result will not be heard, so the next one waits until it must be
+    // over, or until the panel restarts.
+    void pingLeftOpen(uint8_t node);
     void pollSent(uint8_t node, uint32_t nowMs);
-    void checkPings(uint32_t nowMs);
-    void clearPings();
+    bool pingedJustNow(uint8_t node) const;
+    // The values of a device that was away can be old, whatever their source
+    // says, so it is asked once. Returns a node to send zwb_poll to, or 0.
+    uint8_t nodeToPoll() const;
+    void pingAnswered(uint8_t node);
+    // Forgets the times above before they get too old to compare.
+    void checkTimes(uint32_t nowMs, uint32_t openPingMs);
 
     // The panel can't control this lock: shown as such until the panel
     // restarts or the lock becomes a different device.
@@ -209,6 +225,7 @@ class ZwaveDevices {
     int slotOf(uint8_t node) const;
     int addDevice(uint8_t node);
     ZwaveDevice* deviceFor(uint8_t node, bool create);
+    ZwaveDevice* usedDevice(uint8_t node) const;
     ZwaveValue* valueOf(uint8_t node, uint8_t channel, ZwaveProperty property);
     ZwaveCapability* capabilityOf(uint8_t node, uint8_t channel,
                                   ZwaveProperty property);
@@ -219,7 +236,8 @@ class ZwaveDevices {
     void noteLastSequence(uint16_t sequence);
     void restart();
     Outcome applyHello(const ZwaveHelloRecord& hello, uint32_t nowMs);
-    Outcome applyDevice(const ZwaveDeviceRecord& record, uint16_t sequence);
+    Outcome applyDevice(const ZwaveDeviceRecord& record, uint16_t sequence,
+                        uint32_t nowMs);
     Outcome applyCapability(const ZwaveCapabilityRecord& info,
                             uint16_t sequence);
     Outcome applyState(const ZwaveStateRecord& state, uint16_t sequence);

@@ -1,4 +1,4 @@
-"""Physical GC2 zone bypass controls."""
+"""Physical GC2 zone bypass controls and Z-Wave switches."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import Gc2ConfigEntry
 from .entity import Gc2Entity
+from .zwave import Gc2ZwaveControlEntity, async_add_zwave_entities
 
 
 async def async_setup_entry(
@@ -32,6 +33,7 @@ async def async_setup_entry(
 
     add_new_zones()
     entry.async_on_unload(coordinator.async_add_listener(add_new_zones))
+    async_add_zwave_entities(entry, async_add_entities, {"switch": Gc2ZwaveSwitch})
 
 
 class Gc2ZoneBypass(Gc2Entity, SwitchEntity):
@@ -87,3 +89,19 @@ class Gc2ZoneBypass(Gc2Entity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._set_bypass(False)
+
+
+class Gc2ZwaveSwitch(Gc2ZwaveControlEntity, SwitchEntity):
+    """A Z-Wave switch, or one relay of a multi-relay device."""
+
+    _main_property = "on"
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._flag("on")
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._command("on", True)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._command("on", False)

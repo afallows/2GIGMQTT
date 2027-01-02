@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
-from homeassistant.const import EntityCategory, UnitOfElectricPotential
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfElectricPotential
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import Gc2ConfigEntry
 from .entity import Gc2Entity
 from .models import Gc2Snapshot
+from .zwave import Gc2ZwaveEntity, async_add_zwave_entities
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +95,9 @@ async def async_setup_entry(
 
     add_new_users()
     entry.async_on_unload(coordinator.async_add_listener(add_new_users))
+    async_add_zwave_entities(
+        entry, async_add_entities, {"battery": Gc2ZwaveBattery}, battery=True
+    )
 
 
 class Gc2ValueSensor(Gc2Entity, SensorEntity):
@@ -119,6 +123,39 @@ class Gc2ValueSensor(Gc2Entity, SensorEntity):
         if self.spec.attributes is None:
             return None
         return self.spec.attributes(self.coordinator.data)
+
+
+class Gc2ZwaveBattery(Gc2ZwaveEntity, SensorEntity):
+    """Battery level of a Z-Wave device.
+
+    A device that only warns sends `low` in place of a number. That is shown
+    as 0 %, as Z-Wave JS does, so that low-battery automations still fire; the
+    attribute tells the warning from a measured level.
+    """
+
+    _attr_device_class = SensorDeviceClass.BATTERY
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    def __init__(self, coordinator, key) -> None:
+        super().__init__(coordinator, key)
+        self._attr_name = "Battery"
+
+    @property
+    def native_value(self) -> float | None:
+        if self._value("bat") == "low":
+            return 0
+        level = self._number("bat")
+        return level if level is not None and 0 <= level <= 100 else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "node": self.key.node,
+            "low_battery_warning": self._value("bat") == "low",
+            "source": self.zwave.source(self.key.node, 0, "bat"),
+        }
 
 
 class Gc2UserSensor(Gc2Entity, SensorEntity):

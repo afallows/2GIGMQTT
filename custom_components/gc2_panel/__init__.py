@@ -10,6 +10,8 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 
 from .const import CONF_DEVICE_ID, CONF_ROOT_TOPIC, DOMAIN, PLATFORMS
 from .coordinator import Gc2Coordinator
+from .models import parse_zwave_device_identifier
+from .zwave import async_track_zwave_registry
 
 type Gc2ConfigEntry = ConfigEntry[Gc2Coordinator]
 
@@ -22,12 +24,20 @@ def _remove_empty_legacy_devices(
     """Remove obsolete pre-MAC GC2 devices after their entities migrate."""
     device_registry = dr.async_get(hass)
     entity_registry = er.async_get(hass)
-    current_identifier = (DOMAIN, str(entry.data[CONF_DEVICE_ID]))
+    device_id = str(entry.data[CONF_DEVICE_ID])
+    current_identifier = (DOMAIN, device_id)
 
     for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
         if current_identifier in device.identifiers:
             continue
         if not any(identifier[0] == DOMAIN for identifier in device.identifiers):
+            continue
+        # Z-Wave devices are only removed on the panel's word.
+        if any(
+            identifier[0] == DOMAIN
+            and parse_zwave_device_identifier(device_id, identifier[1])
+            for identifier in device.identifiers
+        ):
             continue
         if er.async_entries_for_device(
             entity_registry, device.id, include_disabled_entities=True
@@ -45,12 +55,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: Gc2ConfigEntry) -> bool:
     """Set up a selected GC2 MQTT root."""
     coordinator = Gc2Coordinator(
         hass,
+        entry,
         entry.data[CONF_ROOT_TOPIC],
         entry.data[CONF_DEVICE_ID],
         entry.title,
     )
     await coordinator.async_start()
     entry.runtime_data = coordinator
+    async_track_zwave_registry(hass, entry)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _remove_empty_legacy_devices(hass, entry)
     return True

@@ -1,4 +1,4 @@
-"""Automatically discovered GC2 zones."""
+"""Automatically discovered GC2 zones and Z-Wave contacts."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import Gc2ConfigEntry
 from .entity import Gc2Entity
 from .models import zone_device_class
+from .zwave import Gc2ZwaveEntity, async_add_zwave_entities
 
 
 async def async_setup_entry(
@@ -80,6 +81,7 @@ async def async_setup_entry(
 
     add_new_zones()
     entry.async_on_unload(coordinator.async_add_listener(add_new_zones))
+    async_add_zwave_entities(entry, async_add_entities, {"sensor": Gc2ZwaveContact})
 
 
 class Gc2Zone(Gc2Entity, BinarySensorEntity):
@@ -198,6 +200,23 @@ class Gc2ZoneTrouble(Gc2Entity, BinarySensorEntity):
         return {
             "zone": self.number,
             "summary": self.zone.get("trouble_summary"),
+        }
+
+
+class Gc2ZwaveContact(Gc2ZwaveEntity, BinarySensorEntity):
+    """A Z-Wave contact that is not linked to an alarm zone."""
+
+    _attr_device_class = BinarySensorDeviceClass.OPENING
+
+    @property
+    def is_on(self) -> bool | None:
+        return self._flag("open")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "node": self.key.node,
+            "source": self.zwave.source(self.key.node, 0, "open"),
         }
 
 

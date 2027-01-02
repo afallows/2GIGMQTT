@@ -24,5 +24,87 @@
       "invalid_discovery": "The MQTT message was not a supported GC2 bridge manifest.",
       "already_configured": "This GC2 bridge is already configured."
     }
+  },
+  "entity": {
+    "climate": {
+      "zwave_thermostat": {
+        "state_attributes": {
+          "fan_mode": {
+            "state": {
+              "auto": "Auto",
+              "on": "On",
+              "circ": "Circulate"
+            }
+          },
+          "preset_mode": {
+            "state": {
+              "aux": "Auxiliary heat"
+            }
+          }
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "zwave_invalid": {
+      "message": "{name}: the bridge couldn't read the command. Nothing was done."
+    },
+    "zwave_unsupported": {
+      "message": "{name}: this panel can't control Z-Wave devices. Nothing was done."
+    },
+    "zwave_unavailable": {
+      "message": "{name}: the panel or the device can't be reached right now. Nothing was done."
+    },
+    "zwave_busy": {
+      "message": "{name}: too many commands are waiting, or the panel is adding or removing devices. Nothing was done. Try again later."
+    },
+    "zwave_node": {
+      "message": "{name}: the panel doesn't know this device or relay. Nothing was done."
+    },
+    "zwave_property": {
+      "message": "{name}: the device doesn't have this function, or it can't be set. Nothing was done."
+    },
+    "zwave_value": {
+      "message": "{name}: the device doesn't support this value. Nothing was done."
+    },
+    "zwave_not_controllable": {
+      "message": "{name}: the panel can show this Z-Wave device but not control it. Nothing was done."
+    },
+    "zwave_dead": {
+      "message": "{name}: the panel has marked this device as failed. Nothing was done."
+    },
+    "zwave_late": {
+      "message": "{name}: the panel got to the command too late and didn't run it."
+    },
+    "zwave_device": {
+      "message": "{name}: the device refused the command or reported a failure. Check its state."
+    },
+    "zwave_damaged": {
+      "message": "{name}: the command was damaged on its way to the panel. Nothing was done. Try again."
+    },
+    "zwave_restart": {
+      "message": "{name}: the panel restarted before it answered. The device may still have acted, so check it before trying again."
+    },
+    "zwave_failed": {
+      "message": "{name}: the command failed."
+    },
+    "zwave_failed_reason": {
+      "message": "{name}: the command failed ({reason})."
+    },
+    "zwave_no_answer": {
+      "message": "{name}: no answer came back. The device may still have acted, so check it before trying again."
+    },
+    "zwave_no_answer_reason": {
+      "message": "{name}: no answer came back ({reason}). The device may still have acted, so check it before trying again."
+    },
+    "zwave_expired": {
+      "message": "{name}: the command waited too long and was dropped. Nothing was sent to the device."
+    },
+    "zwave_no_report": {
+      "message": "{name}: the bridge never reported how the command ended. The device may still have acted, so check it before trying again."
+    },
+    "zwave_stopped": {
+      "message": "The integration stopped before the Z-Wave command ended. The device may still have acted."
+    }
   }
 }

@@ -1,0 +1,622 @@
+"""Tests for the Z-Wave entities inside a real Home Assistant core."""
+
+import asyncio
+import json
+
+import pytest
+
+pytest.importorskip("pytest_homeassistant_custom_component")
+
+from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.core import State
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_mqtt_message,
+    mock_restore_cache_with_extra_data,
+)
+
+from custom_components.gc2_panel import (
+    coordinator as coordinator_module,
+    light as light_module,
+)
+from custom_components.gc2_panel.const import DOMAIN
+
+BRIDGE = "gc2_bridge_aabbccddeeff"
+ROOT = f"2gig/gc2/{BRIDGE}"
+ZWAVE_ID = f"{BRIDGE}_zwave"
+
+
+@pytest.fixture(autouse=True)
+def _custom_integration(enable_custom_integrations) -> None:
+    """Allow Home Assistant to load this repository's integration."""
+
+
+class Bridge:
+    """Plays the bridge's side of the MQTT contract."""
+
+    def __init__(self, hass, mqtt_mock) -> None:
+        self.hass = hass
+        self.mqtt = mqtt_mock
+        self.entry = MockConfigEntry(
+            domain=DOMAIN,
+            title="GC2",
+            unique_id=BRIDGE,
+            data={"root_topic": ROOT, "device_id": BRIDGE},
+        )
+        self.entry.add_to_hass(hass)
+
+    async def setup(self) -> None:
+        assert await self.hass.config_entries.async_setup(self.entry.entry_id)
+        await self.hass.async_block_till_done()
+        self.mqtt.async_publish.reset_mock()
+
+    async def send(self, suffix: str, payload) -> None:
+        if not isinstance(payload, str):
+            payload = json.dumps(payload)
+        async_fire_mqtt_message(self.hass, f"{ROOT}/{suffix}", payload)
+        await self.hass.async_block_till_done()
+
+    async def status(self, nodes, **changes) -> None:
+        await self.send(
+            "zwave/status",
+            {"supported": True, "available": True, "control": True, "nodes": nodes}
+            | changes,
+        )
+
+    async def config(self, node, kind, **changes) -> None:
+        await self.send(
+            f"zwave/{node:03d}/config",
+            {
+                "node": node, "kind": kind, "name": f"Device {node}", "channels": 1,
+                "security": "s2a", "zone": 0, "controllable": True,
+                "capabilities": {},
+            }
+            | changes,
+        )
+
+    async def values(self, node, channel=0, source="rep", **entries) -> None:
+        topic = f"{node:03d}/{channel}" if channel else f"{node:03d}"
+        await self.send(
+            f"zwave/{topic}/state",
+            {"values": {k: {"value": v, "source": source} for k, v in entries.items()}},
+        )
+
+    async def device(self, node, kind, config=None, **entries) -> None:
+        await self.config(node, kind, **(config or {}))
+        await self.values(node, **entries)
+        await self.send(f"zwave/{node:03d}/availability", "online")
+
+    def state(self, entity_id) -> str | None:
+        state = self.hass.states.get(entity_id)
+        return state.state if state else None
+
+    def commands(self) -> list[dict]:
+        return [
+            json.loads(call.args[1])
+            for call in self.mqtt.async_publish.call_args_list
+            if call.args[0] == f"{ROOT}/zwave/set"
+        ]
+
+    async def call(self, domain, service, entity_id, *results, **data) -> list[dict]:
+        """Call a service, ending each command in turn with a result."""
+        before = len(self.commands())
+        task = self.hass.async_create_task(
+            self.hass.services.async_call(
+                domain, service, {ATTR_ENTITY_ID: entity_id, **data}, blocking=True
+            )
+        )
+        for number, (status, reason) in enumerate(results, before):
+            for _ in range(20):
+                if len(self.commands()) > number or task.done():
+                    break
+                await asyncio.sleep(0)
+            assert len(self.commands()) == number + 1
+            command = self.commands()[number]
+            for step in ("sent", "accepted", status):
+                async_fire_mqtt_message(
+                    self.hass,
+                    f"{ROOT}/zwave/command_status",
+                    json.dumps(
+                        {k: command[k] for k in ("request_id", "node", "channel", "property")}
+                        | {"status": step, "reason": reason if step == status else ""}
+                    ),
+                )
+        await task
+        return self.commands()[before:]
+
+
+DONE = ("done", "")
+
+
+@pytest.fixture
+async def bridge(hass, mqtt_mock) -> Bridge:
+    """A running integration whose bridge is online."""
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    instance = Bridge(hass, mqtt_mock)
+    await instance.setup()
+    await instance.send("availability", "online")
+    return instance
+
+
+def zwave_entities(hass) -> set[str]:
+    return {
+        entity.unique_id.removeprefix(f"{ZWAVE_ID}_")
+        for entity in er.async_get(hass).entities.values()
+        if entity.unique_id.startswith(ZWAVE_ID)
+    }
+
+
+def zwave_device(hass, node, kind):
+    return dr.async_get(hass).async_get_device(
+        identifiers={(DOMAIN, f"{ZWAVE_ID}_{node:03d}_{kind}")}
+    )
+
+
+async def test_panel_without_support_is_unchanged(hass, bridge) -> None:
+    before = {state.entity_id for state in hass.states.async_all()}
+    await bridge.send("zwave/status", {"supported": False, "available": False, "nodes": []})
+    assert {state.entity_id for state in hass.states.async_all()} == before
+    assert zwave_entities(hass) == set()
+    assert len(dr.async_get(hass).devices) == 1
+    assert bridge.mqtt.async_publish.call_count == 0
+
+
+async def test_state_before_config_and_linked_device(hass, bridge) -> None:
+    await bridge.values(5, on=True)
+    await bridge.send("zwave/005/availability", "online")
+    await bridge.config(5, "switch", name="Porch Light")
+    assert zwave_entities(hass) == set()
+    await bridge.status([5])
+    state = hass.states.get("switch.porch_light")
+    assert state.state == "on"
+    assert state.attributes["friendly_name"] == "Porch Light"
+    device = zwave_device(hass, 5, "switch")
+    panel = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, BRIDGE)})
+    assert device.via_device_id == panel.id
+    assert panel.name == "GC2"
+
+
+async def test_availability_needs_bridge_panel_and_node(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    assert bridge.state("switch.device_5") == "off"
+    await bridge.send("zwave/005/availability", "offline")
+    assert bridge.state("switch.device_5") == "unavailable"
+    await bridge.send("zwave/005/availability", "online")
+    await bridge.status([5], available=False)
+    assert bridge.state("switch.device_5") == "unavailable"
+    await bridge.status([5])
+    assert bridge.state("switch.device_5") == "off"
+    await bridge.send("availability", "offline")
+    assert bridge.state("switch.device_5") == "unavailable"
+
+
+async def test_unknown_values_stay_unknown(hass, bridge) -> None:
+    await bridge.status([5, 6, 9, 14, 30])
+    await bridge.device(5, "switch", on=None, bat=None)
+    await bridge.device(6, "dimmer", level=None)
+    await bridge.device(9, "lock", lock=None)
+    await bridge.device(14, "sensor", open=None)
+    await bridge.device(30, "thermostat", mode=None, temp=None, unit=None)
+    for entity_id in (
+        "switch.device_5", "sensor.device_5_battery", "light.device_6",
+        "lock.device_9", "binary_sensor.device_14", "climate.device_30",
+    ):
+        assert bridge.state(entity_id) == "unknown", entity_id
+
+
+async def test_switch_waits_for_the_report(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    [command] = await bridge.call("switch", "turn_on", "switch.device_5", DONE)
+    assert len(command.pop("request_id")) == 32
+    assert command == {"node": 5, "channel": 0, "property": "on", "value": True}
+    call = bridge.mqtt.async_publish.call_args
+    assert call.args[2:4] == (1, False)
+    assert bridge.state("switch.device_5") == "off"
+    await bridge.values(5, on=True)
+    assert bridge.state("switch.device_5") == "on"
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "text"),
+    [
+        ("failed", "busy", "Device 9: too many commands.* Nothing was done"),
+        ("failed", "restart", "restarted.*may still have acted"),
+        ("failed", "brand_new", r"failed \(brand_new\)"),
+        ("no_answer", "", "may still have acted"),
+        ("expired", "", "Nothing was sent"),
+    ],
+)
+async def test_bad_endings_are_errors_and_never_resent(
+    hass, bridge, status, reason, text
+) -> None:
+    await bridge.status([9])
+    await bridge.device(9, "lock", lock="locked")
+    with pytest.raises(HomeAssistantError, match=text):
+        await bridge.call("lock", "unlock", "lock.device_9", (status, reason))
+    assert len(bridge.commands()) == 1
+    assert bridge.state("lock.device_9") == "locked"
+
+
+async def test_silence_and_foreign_results(hass, bridge, monkeypatch) -> None:
+    monkeypatch.setattr(coordinator_module, "ZWAVE_COMMAND_TIMEOUT", 0.05)
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    task = hass.async_create_task(bridge.call("switch", "turn_on", "switch.device_5"))
+    await asyncio.sleep(0)
+    for payload in ('{"request_id":"other","status":"done"}', "oops", "[]", ""):
+        async_fire_mqtt_message(hass, f"{ROOT}/zwave/command_status", payload)
+    with pytest.raises(HomeAssistantError, match="may still have acted"):
+        await task
+    assert len(bridge.commands()) == 1
+
+
+async def test_unload_ends_waiting_commands(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    task = hass.async_create_task(bridge.call("switch", "turn_on", "switch.device_5"))
+    await asyncio.sleep(0.01)
+    assert await hass.config_entries.async_unload(bridge.entry.entry_id)
+    with pytest.raises(HomeAssistantError, match="may still have acted"):
+        await task
+
+
+@pytest.mark.parametrize("blocked", ["panel", "device", "missing"])
+async def test_no_control_is_a_clear_error(hass, bridge, blocked) -> None:
+    await bridge.status([9], **({"control": False} if blocked == "panel" else {}))
+    await bridge.device(
+        9, "lock",
+        {"controllable": {"device": False, "missing": None}.get(blocked, True)},
+        lock="locked",
+    )
+    state = hass.states.get("lock.device_9")
+    assert state.state == "locked"
+    assert state.attributes["controllable"] is False
+    with pytest.raises(HomeAssistantError, match="not control it"):
+        await bridge.call("lock", "unlock", "lock.device_9")
+    assert bridge.commands() == []
+
+
+async def test_lock_states_and_commands(hass, bridge) -> None:
+    await bridge.status([9])
+    await bridge.device(9, "lock", lock="jammed")
+    assert bridge.state("lock.device_9") == "jammed"
+    await bridge.values(9, lock="unlocked")
+    assert bridge.state("lock.device_9") == "unlocked"
+    [lock] = await bridge.call("lock", "lock", "lock.device_9", DONE)
+    [unlock] = await bridge.call("lock", "unlock", "lock.device_9", DONE)
+    assert (lock["value"], unlock["value"]) == ("locked", "unlocked")
+    assert lock["request_id"] != unlock["request_id"]
+    assert bridge.state("lock.device_9") == "unlocked"
+
+
+async def test_light_levels(hass, bridge) -> None:
+    await bridge.status([6])
+    await bridge.device(6, "dimmer", level=0)
+
+    async def level(service, **data):
+        [command] = await bridge.call("light", service, "light.device_6", DONE, **data)
+        assert command["property"] == "level"
+        return command["value"]
+
+    assert bridge.state("light.device_6") == "off"
+    assert await level("turn_on") == 99
+    assert await level("turn_on", brightness=1) == 1
+    assert await level("turn_on", brightness=255) == 99
+    await bridge.values(6, level=45)
+    assert hass.states.get("light.device_6").attributes["brightness"] == 116
+    await bridge.values(6, level=0)
+    assert await level("turn_on") == 45
+    assert await level("turn_on", brightness=0) == 0
+    assert await level("turn_off") == 0
+
+
+async def test_light_forgets_the_steps_of_a_fade(hass, bridge, monkeypatch) -> None:
+    now = 1000.0
+    monkeypatch.setattr(light_module, "monotonic", lambda: now)
+    await bridge.status([6])
+    await bridge.device(6, "dimmer", level=45)
+
+    async def turn_on_level() -> int:
+        [command] = await bridge.call("light", "turn_on", "light.device_6", DONE)
+        return command["value"]
+
+    # A step while the command still waits, and one after it ended.
+    # Not tracked by Home Assistant: its helpers would wait for the command.
+    task = asyncio.create_task(
+        hass.services.async_call(
+            "light", "turn_off", {ATTR_ENTITY_ID: "light.device_6"}, blocking=True
+        )
+    )
+    await asyncio.sleep(0.01)
+    now += 25
+    async_fire_mqtt_message(
+        hass,
+        f"{ROOT}/zwave/006/state",
+        '{"values":{"level":{"value":30,"source":"rep"}}}',
+    )
+    assert hass.states.get("light.device_6").attributes["brightness"] == 77
+    async_fire_mqtt_message(
+        hass,
+        f"{ROOT}/zwave/command_status",
+        json.dumps(
+            {"request_id": bridge.commands()[-1]["request_id"], "status": "done"}
+        ),
+    )
+    await task
+    now += 9
+    await bridge.values(6, level=12)
+    assert hass.states.get("light.device_6").attributes["brightness"] == 31
+    await bridge.values(6, level=0)
+    assert await turn_on_level() == 45
+
+    # Switching on ends the fade at once.
+    await bridge.values(6, level=60)
+    assert await turn_on_level() == 60
+
+    # Later changes, such as at the dimmer itself, count again.
+    await bridge.call("light", "turn_off", "light.device_6", DONE)
+    now += 10
+    await bridge.values(6, level=20)
+    assert await turn_on_level() == 20
+
+
+async def test_light_recalls_its_level_after_a_restart(hass, mqtt_mock) -> None:
+    mock_restore_cache_with_extra_data(
+        hass, [(State("light.device_6", "off"), {"last_level": 30})]
+    )
+    bridge = Bridge(hass, mqtt_mock)
+    await bridge.setup()
+    await bridge.send("availability", "online")
+    await bridge.status([6])
+    await bridge.device(6, "dimmer", level=0)
+    [command] = await bridge.call("light", "turn_on", "light.device_6", DONE)
+    assert command["value"] == 30
+
+
+async def test_relays(hass, bridge) -> None:
+    await bridge.status([20])
+    await bridge.config(20, "switch", name="Relay Box", channels=2)
+    await bridge.values(20, 1, on=False)
+    await bridge.values(20, 2, on=None)
+    await bridge.send("zwave/020/availability", "online")
+    assert zwave_entities(hass) == {"020_switch_1", "020_switch_2"}
+    assert bridge.state("switch.relay_box_1") == "off"
+    assert bridge.state("switch.relay_box_2") == "unknown"
+    assert (
+        hass.states.get("switch.relay_box_2").attributes["friendly_name"]
+        == "Relay Box 2"
+    )
+    [command] = await bridge.call("switch", "turn_on", "switch.relay_box_2", DONE)
+    assert command["channel"] == 2
+
+
+async def test_relays_replace_a_half_read_device(hass, bridge) -> None:
+    await bridge.status([20])
+    await bridge.device(20, "switch", {"controllable": False}, on=None)
+    assert zwave_entities(hass) == {"020_switch_0"}
+    await bridge.config(20, "switch", channels=2)
+    assert zwave_entities(hass) == {"020_switch_1", "020_switch_2"}
+    await bridge.config(20, "switch", controllable=False)
+    assert {"020_switch_1", "020_switch_2"} <= zwave_entities(hass)
+    assert bridge.state("switch.device_20_1") == "unavailable"
+
+
+async def test_battery_and_contact(hass, bridge) -> None:
+    await bridge.status([14, 15])
+    await bridge.device(14, "sensor", open=True, bat="low")
+    await bridge.device(15, "sensor", {"zone": 20}, open=True, bat=80)
+    assert bridge.state("binary_sensor.device_14") == "on"
+    low = hass.states.get("sensor.device_14_battery")
+    assert (low.state, low.attributes["low_battery_warning"]) == ("0", True)
+    full = hass.states.get("sensor.device_15_battery")
+    assert (full.state, full.attributes["low_battery_warning"]) == ("80", False)
+    assert hass.states.get("binary_sensor.device_15") is None
+    # Linking the other contact to a zone later removes its duplicate.
+    await bridge.config(14, "sensor", zone=21)
+    assert zwave_entities(hass) == {"014_sensor_0_battery", "015_sensor_0_battery"}
+
+
+CAPABILITIES = {
+    "mode": ["off", "heat", "cool", "auto", "aux"],
+    "fan": ["auto", "on", "circ"],
+    "heat": {"min": 45.0, "max": 85.0, "step": 1.0},
+    "cool": {"min": 60.0, "max": 95.0, "step": 1.0},
+}
+
+
+async def thermostat(bridge, capabilities=CAPABILITIES, **entries) -> None:
+    await bridge.status([30])
+    await bridge.device(
+        30, "thermostat", {"capabilities": capabilities},
+        **(
+            {"temp": 70.5, "unit": "F", "mode": "heat", "fan": "auto",
+             "heat": 68.0, "cool": 76.0}
+            | entries
+        ),
+    )
+
+
+async def test_thermostat_state(hass, bridge) -> None:
+    await thermostat(bridge)
+    state = hass.states.get("climate.device_30")
+    assert state.state == "heat"
+    assert state.attributes["hvac_modes"] == ["off", "heat", "cool", "heat_cool"]
+    assert state.attributes["fan_modes"] == ["auto", "on", "circ"]
+    assert state.attributes["preset_modes"] == ["none", "aux"]
+    assert state.attributes["current_temperature"] == 70.5
+    assert state.attributes["temperature"] == 68.0
+    assert (state.attributes["min_temp"], state.attributes["max_temp"]) == (45, 85)
+    await thermostat(bridge, mode="auto")
+    state = hass.states.get("climate.device_30")
+    assert state.state == "heat_cool"
+    assert state.attributes["temperature"] is None
+    assert state.attributes["target_temp_low"] == 68.0
+    assert state.attributes["target_temp_high"] == 76.0
+    assert (state.attributes["min_temp"], state.attributes["max_temp"]) == (45, 95)
+    await thermostat(bridge, mode="aux")
+    state = hass.states.get("climate.device_30")
+    assert (state.state, state.attributes["preset_mode"]) == ("heat", "aux")
+    await thermostat(bridge, mode="off")
+    state = hass.states.get("climate.device_30")
+    assert (state.state, state.attributes["temperature"]) == ("off", None)
+
+
+async def test_thermostat_commands(hass, bridge) -> None:
+    await thermostat(bridge)
+
+    async def sent(service, *results, **data):
+        commands = await bridge.call(
+            "climate", service, "climate.device_30", *results, **data
+        )
+        return [(item["property"], item["value"]) for item in commands]
+
+    assert await sent("set_hvac_mode", DONE, hvac_mode="heat_cool") == [("mode", "auto")]
+    assert await sent("set_fan_mode", DONE, fan_mode="circ") == [("fan", "circ")]
+    assert await sent("set_preset_mode", DONE, preset_mode="aux") == [("mode", "aux")]
+    assert await sent("turn_off", DONE) == [("mode", "off")]
+    assert await sent("set_temperature", DONE, temperature=70.3) == [("heat", 70.0)]
+    assert await sent(
+        "set_temperature", DONE, DONE, temperature=75, hvac_mode="cool"
+    ) == [("mode", "cool"), ("cool", 75.0)]
+    with pytest.raises(HomeAssistantError, match="low and a high"):
+        await sent("set_temperature", target_temp_low=60, target_temp_high=70)
+
+    await thermostat(bridge, mode="auto")
+    # Upwards the cooling setpoint moves first, downwards the heating one.
+    assert await sent(
+        "set_temperature", DONE, DONE, target_temp_low=78, target_temp_high=82
+    ) == [("cool", 82.0), ("heat", 78.0)]
+    assert await sent(
+        "set_temperature", DONE, DONE, target_temp_low=60, target_temp_high=66
+    ) == [("heat", 60.0), ("cool", 66.0)]
+    with pytest.raises(HomeAssistantError, match="two setpoints"):
+        await sent("set_temperature", temperature=70)
+    # Inside the shared range, but not inside the cooling one.
+    with pytest.raises(HomeAssistantError, match="outside the cool range"):
+        await sent("set_temperature", target_temp_low=50, target_temp_high=55)
+
+    await thermostat(bridge, mode="off")
+    with pytest.raises(HomeAssistantError, match="no setpoint"):
+        await sent("set_temperature", temperature=70)
+
+
+async def test_a_failed_mode_change_stops_the_setpoint(hass, bridge) -> None:
+    await thermostat(bridge)
+    with pytest.raises(HomeAssistantError, match="no answer"):
+        await bridge.call(
+            "climate", "set_temperature", "climate.device_30",
+            ("no_answer", ""), temperature=75, hvac_mode="cool",
+        )
+    assert len(bridge.commands()) == 1
+
+
+async def test_thermostat_in_celsius_with_unknown_limits(hass, bridge) -> None:
+    unknown = {"min": None, "max": None, "step": None}
+    await thermostat(
+        bridge, {"mode": ["off", "heat"], "heat": unknown},
+        unit="C", temp=20.5, heat=20.0, cool=None, fan=None,
+    )
+    state = hass.states.get("climate.device_30")
+    assert state.attributes["current_temperature"] == 68.9
+    assert state.attributes["temperature"] == 68.0
+    assert state.attributes["min_temp"] == pytest.approx(44.6, abs=0.5)
+    assert state.attributes["max_temp"] == pytest.approx(95, abs=0.5)
+    assert "fan_modes" not in state.attributes
+    [command] = await bridge.call(
+        "climate", "set_temperature", "climate.device_30", DONE, temperature=70
+    )
+    assert command["value"] == 21.1
+
+
+async def test_thermostat_without_a_unit_or_capabilities(hass, bridge) -> None:
+    await thermostat(bridge, {}, unit=None)
+    state = hass.states.get("climate.device_30")
+    assert state.state == "heat"
+    assert state.attributes["current_temperature"] is None
+    assert state.attributes["hvac_modes"] == ["heat"]
+    with pytest.raises(HomeAssistantError, match="unit is not known"):
+        await bridge.call(
+            "climate", "set_temperature", "climate.device_30", temperature=70
+        )
+    assert bridge.commands() == []
+
+
+async def test_rename_keeps_the_entity_and_the_users_name(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", {"name": "Porch Light"}, on=True)
+    await bridge.config(5, "switch", name="Garden Light")
+    state = hass.states.get("switch.porch_light")
+    assert state.attributes["friendly_name"] == "Garden Light"
+    dr.async_get(hass).async_update_device(
+        zwave_device(hass, 5, "switch").id, name_by_user="Mine"
+    )
+    await bridge.config(5, "switch", name="Yard Light")
+    await hass.async_block_till_done()
+    assert (
+        hass.states.get("switch.porch_light").attributes["friendly_name"] == "Mine"
+    )
+    assert zwave_entities(hass) == {"005_switch_0"}
+
+
+async def test_removed_only_when_the_list_is_complete(hass, bridge) -> None:
+    await bridge.status([5, 6])
+    await bridge.device(5, "switch", on=True, bat=50)
+    await bridge.device(6, "dimmer", level=5)
+    everything = zwave_entities(hass)
+    await bridge.status([], available=False)
+    assert zwave_entities(hass) == everything
+    await bridge.send("availability", "offline")
+    await bridge.status([])
+    assert zwave_entities(hass) == everything
+    await bridge.status([6])
+    assert zwave_entities(hass) == everything
+    await bridge.send("availability", "online")
+    assert zwave_entities(hass) == {"006_dimmer_0"}
+    assert hass.states.get("switch.device_5") is None
+    assert zwave_device(hass, 5, "switch") is None
+    assert zwave_device(hass, 6, "dimmer") is not None
+    # The node may come back.
+    await bridge.status([5, 6])
+    assert bridge.state("switch.device_5") == "on"
+
+
+async def test_another_kind_is_another_device(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=True)
+    await bridge.config(5, "lock")
+    await bridge.values(5, lock="locked")
+    assert zwave_entities(hass) == {"005_lock_0"}
+    assert zwave_device(hass, 5, "switch") is None
+    assert bridge.state("lock.device_5") == "locked"
+
+
+async def test_customisations_survive_restarts(hass, bridge) -> None:
+    await bridge.status([5, 9])
+    await bridge.device(5, "switch", on=True)
+    await bridge.device(9, "lock", lock="locked")
+    er.async_get(hass).async_update_entity(
+        "switch.device_5", new_entity_id="switch.mine", name="Mine"
+    )
+    device_id = zwave_device(hass, 5, "switch").id
+
+    # Restart while the bridge is away: nothing arrives, nothing is lost.
+    assert await hass.config_entries.async_reload(bridge.entry.entry_id)
+    await hass.async_block_till_done()
+    assert zwave_entities(hass) == {"005_switch_0", "009_lock_0"}
+    assert bridge.state("switch.mine") == "unavailable"
+
+    # It returns without node 9, which was removed in the meantime.
+    await bridge.send("availability", "online")
+    await bridge.device(5, "switch", on=False)
+    await bridge.device(9, "lock", lock="locked")
+    assert zwave_entities(hass) == {"005_switch_0", "009_lock_0"}
+    await bridge.status([5])
+    assert zwave_entities(hass) == {"005_switch_0"}
+    assert bridge.state("switch.mine") == "off"
+    assert hass.states.get("switch.mine").attributes["friendly_name"] == "Mine"
+    assert zwave_device(hass, 5, "switch").id == device_id

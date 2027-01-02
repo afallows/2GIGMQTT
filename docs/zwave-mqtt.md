@@ -1,0 +1,113 @@
+# Z-Wave topics
+
+Z-Wave devices need panel firmware that answers the `zwb_` console commands. Stock GC2 firmware doesn't, and then none of these topics exist except `zwave/status`.
+
+All topics are below the bridge's root topic, `<base>/<device>/`. Node numbers in topics have three digits. All topics are retained except `zwave/set`.
+
+## `zwave/status`
+
+```json
+{"supported":true,"available":true,"control":false,"interface":1,"panel_build":20010,
+ "device_count":2,"nodes":[5,20],"lists":4,"damaged_records":0,"lost_pushes":0}
+```
+
+- `supported`: `true`, `false`, or `null` while the bridge doesn't know yet.
+- `available`: the first complete list has arrived and the bridge can still talk to the panel. `false` in listen-only mode, during passthrough, while the panel restarts, and while its debug access is locked. When `false`, every Z-Wave entity is unavailable.
+- `control`: the panel accepts Z-Wave commands.
+- `nodes`: every node the bridge knows. Ignore retained topics of other nodes, and remove their entities, but only while `available` is `true`.
+
+The bridge publishes `config`, `state` and `availability` of a node before the `status` that lists it. When a node's kind changes, it clears the node's topics and lists the node again only after the new `config`.
+
+## `zwave/<node>/config`
+
+```json
+{"node":30,"kind":"thermostat","name":"Living Room","channels":1,"security":"s2a","zone":0,
+ "controllable":true,
+ "capabilities":{"mode":["off","heat","cool"],"fan":["auto","on"],
+                 "heat":{"min":45.0,"max":85.0,"step":1.0},
+                 "cool":{"min":60.0,"max":95.0,"step":1.0}}}
+```
+
+- `kind`: `switch`, `dimmer`, `lock`, `thermostat`, `sensor`, `other`.
+- `channels`: 2 or more means a multi-relay device; its relays are channels 1, 2 and so on.
+- `zone`: the alarm zone this sensor is linked to, or `0`.
+- `controllable`: whether the panel can control this device at all.
+- `capabilities` is `{}` for anything but a thermostat. An unknown limit is `null`.
+- An empty message means the node was removed.
+
+## `zwave/<node>/state` and `zwave/<node>/<channel>/state`
+
+The first is for the whole device, the second for one relay of a multi-relay device.
+
+```json
+{"values":{"lock":{"value":"locked","source":"rep"},"bat":{"value":80,"source":"old"}}}
+```
+
+- `source`: `rep` reported by the device, `poll` asked by the panel, `old` the last value the panel remembers.
+- `value` is `null` when unknown. Never show that as off, closed or locked.
+
+| Value | Type |
+|---|---|
+| `on`, `open` | `true`, `false` |
+| `level` | 0 to 99 |
+| `lock` | `locked`, `unlocked`, `jammed` |
+| `temp`, `heat`, `cool` | number |
+| `unit` | `F`, `C` |
+| `mode`, `fan` | text, as in `capabilities` |
+| `bat` | 0 to 100, or `low` |
+
+`bat` is only in the whole-device message. Only devices of kind `switch` and `dimmer` have relays. If a relay device temporarily reports one channel, its relay topics stay.
+
+## `zwave/<node>/availability`
+
+`online` or `offline`, from the panel's own failed-device mark.
+
+## `zwave/set`
+
+Not retained. One command per message, for all devices:
+
+```json
+{"node":20,"channel":2,"property":"on","value":true,"request_id":"a1"}
+```
+
+- `property` is `on`, `level`, `lock`, `mode`, `fan`, `heat` or `cool`. `value` has the type from the table above.
+- `channel` is `0` unless the device has relays. `request_id` is optional, up to 32 characters from `A-Z a-z 0-9 - _`.
+- A command is never carried out late. If it is still waiting after 10 seconds (lock) or 30 seconds (everything else), it is dropped and reported as `expired`. Commands go out at most once a second, so 20 devices at once take about 20 seconds.
+- Up to 32 commands can wait. Further ones are refused with `busy`.
+
+## `zwave/command_status`
+
+```json
+{"request_id":"a1","node":20,"channel":2,"property":"on","status":"done","reason":""}
+```
+
+| `status` | Meaning |
+|---|---|
+| `sent` | On its way to the panel |
+| `accepted` | The panel took the command |
+| `done` | The device took the command |
+| `failed` | The device or the panel refused; see `reason` |
+| `no_answer` | Nothing came back. **The device may still have acted** |
+| `expired` | Dropped before it was sent |
+
+Every accepted `zwave/set` message ends with exactly one `done`, `failed`, `no_answer` or `expired`, also when the panel or the bridge connection restarts meanwhile. Only a restart of the bridge itself can lose it. `request_id` is returned unchanged.
+
+| `reason` | Meaning |
+|---|---|
+| `invalid` | The message couldn't be read |
+| `unsupported` | This panel can't control Z-Wave devices |
+| `unavailable` | The bridge can't send to the panel now |
+| `busy` | Too many commands, or the panel is adding or removing devices |
+| `node` | No such device or relay |
+| `property` | The device doesn't have this property, or it can't be set |
+| `value` | Out of range or not supported by the device |
+| `not_controllable` | The panel can only show this device |
+| `dead` | The panel has marked the device as failed |
+| `late` | The panel got to the command too late and didn't run it |
+| `device` | The device refused or reported a failure |
+| `damaged` | The command was damaged on the way twice |
+| `restart` | The panel restarted before answering |
+
+`no_answer` has an empty reason, or `restart`. A command that was sent when the panel restarted always ends in `no_answer`, because the device may already have acted. `failed` therefore means the panel answered, or the command never left the bridge.
+
+The device's new state always comes from its `state` topic, never from this one.

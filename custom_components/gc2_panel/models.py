@@ -10,6 +10,28 @@ from typing import Any
 _ZONE_TOPIC = re.compile(r"zone/(\d{2})/state$")
 _USER_TOPIC = re.compile(r"user/(\d{3})/state$")
 _TROUBLE_TOPIC = re.compile(r"panel/trouble/(\d{2})$")
+_ZWAVE_NODE_TOPIC = re.compile(r"zwave/(\d{3})/(config|state|availability)$")
+_ZWAVE_CHANNEL_TOPIC = re.compile(r"zwave/(\d{3})/(\d{1,3})/state$")
+
+ZWAVE_KINDS = ("switch", "dimmer", "lock", "thermostat", "sensor", "other")
+# Reasons of a failed command that have their own message.
+ZWAVE_FAILURE_REASONS = (
+    "invalid",
+    "unsupported",
+    "unavailable",
+    "busy",
+    "node",
+    "property",
+    "value",
+    "not_controllable",
+    "dead",
+    "late",
+    "device",
+    "damaged",
+    "restart",
+)
+# Kinds with one entity per relay when the device has several channels.
+_ZWAVE_RELAY_KINDS = ("switch", "dimmer")
 
 PANEL_STATE_EVENT_TYPES = (
     "disarmed",
@@ -145,6 +167,278 @@ def _json_object(payload: str) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def _number(value: Any) -> float | int | None:
+    """Return a JSON number; booleans and text are not numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def zwave_level_to_brightness(level: Any) -> int | None:
+    """Convert a Z-Wave level (0 to 99) to a brightness (0 to 255)."""
+    number = _number(level)
+    if number is None or not 0 <= number <= 99:
+        return None
+    return round(number * 255 / 99)
+
+
+def zwave_brightness_to_level(brightness: float) -> int:
+    """Convert a brightness to a Z-Wave level; only 0 may switch off."""
+    if brightness <= 0:
+        return 0
+    return min(99, max(1, round(brightness * 99 / 255)))
+
+
+def zwave_snap_to_step(
+    value: float, low: float | None, high: float | None, step: float | None
+) -> float | None:
+    """Fit a setpoint to the device's steps; None when it is out of range.
+
+    Home Assistant converts between F and C, so a value that was a whole step
+    in one unit arrives slightly beside it in the other.
+    """
+    if step is not None and step > 0:
+        base = low if low is not None else 0.0
+        value = base + round((value - base) / step) * step
+    value = round(value, 1)
+    if (low is not None and value < low) or (high is not None and value > high):
+        return None
+    return value
+
+
+def zwave_command_error(status: str, reason: str) -> str | None:
+    """Return the message key for a command that ended badly, else None.
+
+    Only a command that may have reached the device gets a message warning
+    that it may have acted. `no_answer` always does, whatever its reason.
+    """
+    if status == "expired":
+        return "zwave_expired"
+    if status == "no_answer":
+        if reason in ("", "restart"):
+            return "zwave_restart" if reason else "zwave_no_answer"
+        return "zwave_no_answer_reason"
+    if status == "failed":
+        if reason in ZWAVE_FAILURE_REASONS:
+            return f"zwave_{reason}"
+        return "zwave_failed_reason" if reason else "zwave_failed"
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class ZwaveEntityKey:
+    """What one Z-Wave entity stands for, independent of any name."""
+
+    node: int
+    kind: str
+    channel: int = 0
+    battery: bool = False
+
+    def unique_id(self, bridge_id: str) -> str:
+        """Return the entity's unique id, which a rename never changes."""
+        base = zwave_device_identifier(bridge_id, self.node, self.kind)
+        return f"{base}_{self.channel}{'_battery' if self.battery else ''}"
+
+
+def zwave_device_identifier(bridge_id: str, node: int, kind: str) -> str:
+    """Identify a device; a node number reused for another kind is a new one."""
+    return f"{bridge_id}_zwave_{node:03d}_{kind}"
+
+
+def parse_zwave_unique_id(bridge_id: str, unique_id: str) -> ZwaveEntityKey | None:
+    """Return the key behind a unique id of this bridge's Z-Wave entities."""
+    match = re.fullmatch(
+        rf"{re.escape(bridge_id)}_zwave_(\d{{3}})_([a-z]+)_(\d+)(_battery)?", unique_id
+    )
+    if match is None:
+        return None
+    return ZwaveEntityKey(
+        int(match[1]), match[2], int(match[3]), match[4] is not None
+    )
+
+
+def parse_zwave_device_identifier(
+    bridge_id: str, identifier: str
+) -> tuple[int, str] | None:
+    """Return node and kind of one of this bridge's Z-Wave devices."""
+    match = re.fullmatch(
+        rf"{re.escape(bridge_id)}_zwave_(\d{{3}})_([a-z]+)", identifier
+    )
+    return None if match is None else (int(match[1]), match[2])
+
+
+@dataclass(slots=True)
+class ZwaveSnapshot:
+    """Z-Wave devices of the panel, in whatever order their topics arrive."""
+
+    status: dict[str, Any] = field(default_factory=dict)
+    configs: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Values by node and channel; channel 0 is the whole device.
+    states: dict[tuple[int, int], dict[str, Any]] = field(default_factory=dict)
+    online: dict[int, bool] = field(default_factory=dict)
+
+    @property
+    def available(self) -> bool:
+        """Whether the bridge has a complete list and can reach the panel."""
+        return self.status.get("available") is True
+
+    @property
+    def nodes(self) -> frozenset[int] | None:
+        """Nodes the bridge knows, or None when it has not said."""
+        nodes = self.status.get("nodes")
+        if not isinstance(nodes, list):
+            return None
+        return frozenset(
+            node for node in nodes if isinstance(node, int) and not isinstance(node, bool)
+        )
+
+    def has_node(self, node: int) -> bool:
+        """Whether a node is real and not a retained leftover."""
+        return node in (self.nodes or ()) and node in self.configs
+
+    def kind(self, node: int) -> str | None:
+        """Return the kind of a configured node; unknown kinds are `other`."""
+        config = self.configs.get(node)
+        if config is None:
+            return None
+        kind = config.get("kind")
+        return kind if kind in ZWAVE_KINDS else "other"
+
+    def name(self, node: int) -> str:
+        """Return the name programmed in the panel."""
+        name = self.configs.get(node, {}).get("name")
+        return str(name) if name else f"Z-Wave device {node}"
+
+    def channels(self, node: int) -> int:
+        """Return the number of channels, at least 1."""
+        channels = _number(self.configs.get(node, {}).get("channels"))
+        return min(255, max(1, int(channels))) if channels is not None else 1
+
+    def controllable(self, node: int) -> bool:
+        """Both the panel and the device must say yes; silence means no."""
+        return (
+            self.status.get("control") is True
+            and self.configs.get(node, {}).get("controllable") is True
+        )
+
+    def node_available(self, node: int) -> bool:
+        """Whether the values of a node are current and it can be reached."""
+        return self.available and self.has_node(node) and self.online.get(node) is True
+
+    def value(self, node: int, channel: int, prop: str) -> Any:
+        """Return one value, or None when it is unknown."""
+        entry = self.states.get((node, channel), {}).get(prop)
+        return entry.get("value") if isinstance(entry, dict) else None
+
+    def source(self, node: int, channel: int, prop: str) -> str | None:
+        """Return where a value came from: rep, poll or old."""
+        entry = self.states.get((node, channel), {}).get(prop)
+        return entry.get("source") if isinstance(entry, dict) else None
+
+    def _main_keys(self, node: int) -> set[ZwaveEntityKey]:
+        kind = self.kind(node)
+        if kind is None or kind == "other":
+            return set()
+        if kind == "sensor" and self.configs[node].get("zone", 0) not in (0, None):
+            # The alarm zone already has an entity for this contact.
+            return set()
+        channels = self.channels(node)
+        if kind in _ZWAVE_RELAY_KINDS and channels >= 2:
+            return {
+                ZwaveEntityKey(node, kind, channel)
+                for channel in range(1, channels + 1)
+            }
+        return {ZwaveEntityKey(node, kind)}
+
+    def has_entity(self, key: ZwaveEntityKey) -> bool:
+        """Whether the current config still describes this entity."""
+        if not self.has_node(key.node) or self.kind(key.node) != key.kind:
+            return False
+        return key.battery or key in self._main_keys(key.node)
+
+    def entity_keys(self) -> set[ZwaveEntityKey]:
+        """Return every entity the devices need right now."""
+        keys: set[ZwaveEntityKey] = set()
+        for node in self.configs:
+            if not self.has_node(node):
+                continue
+            keys |= self._main_keys(node)
+            if "bat" in self.states.get((node, 0), {}):
+                keys.add(ZwaveEntityKey(node, self.kind(node) or "other", 0, True))
+        return keys
+
+    def is_device_gone(self, node: int, kind: str) -> bool:
+        """Whether a complete list shows that this device no longer exists.
+
+        A node whose config has not arrived yet is not gone.
+        """
+        if not self.available or (nodes := self.nodes) is None:
+            return False
+        if node not in nodes:
+            return True
+        return node in self.configs and self.kind(node) != kind
+
+    def is_entity_gone(self, key: ZwaveEntityKey) -> bool:
+        """Whether an entity must be removed, rather than be unavailable.
+
+        Apart from its device, that is the whole-device entity of what turned
+        out to be a multi-relay device, and a contact now linked to a zone. A
+        relay that is missing may come back: a device the panel has not fully
+        read counts as one channel.
+        """
+        if self.is_device_gone(key.node, key.kind):
+            return True
+        if not self.available or key.node not in self.configs or key.battery:
+            return False
+        return key.channel == 0 and key not in self._main_keys(key.node)
+
+    def apply_message(self, suffix: str, payload: str) -> bool:
+        """Apply one message below `zwave/`; return whether anything changed."""
+        if suffix == "zwave/status":
+            value = _json_object(payload) if payload else {}
+            if value is None or value == self.status:
+                return False
+            self.status = value
+            return True
+
+        if match := _ZWAVE_CHANNEL_TOPIC.fullmatch(suffix):
+            return self._apply_state((int(match[1]), int(match[2])), payload)
+
+        match = _ZWAVE_NODE_TOPIC.fullmatch(suffix)
+        if match is None:
+            return False
+        node = int(match[1])
+        if match[2] == "state":
+            return self._apply_state((node, 0), payload)
+
+        if match[2] == "availability":
+            if not payload:
+                return self.online.pop(node, None) is not None
+            online = payload.strip().lower() == "online"
+            if online == self.online.get(node):
+                return False
+            self.online[node] = online
+            return True
+
+        if not payload:
+            return self.configs.pop(node, None) is not None
+        config = _json_object(payload)
+        if config is None or config == self.configs.get(node):
+            return False
+        self.configs[node] = config
+        return True
+
+    def _apply_state(self, key: tuple[int, int], payload: str) -> bool:
+        if not payload:
+            return self.states.pop(key, None) is not None
+        message = _json_object(payload)
+        values = message.get("values") if message is not None else None
+        if not isinstance(values, dict) or values == self.states.get(key):
+            return False
+        self.states[key] = values
+        return True
+
+
 @dataclass(slots=True)
 class Gc2Snapshot:
     """Latest retained and live data received below one bridge topic."""
@@ -165,6 +459,7 @@ class Gc2Snapshot:
     sounder_volume: int | None = None
     zones: dict[int, dict[str, Any]] = field(default_factory=dict)
     users: dict[int, dict[str, Any]] = field(default_factory=dict)
+    zwave: ZwaveSnapshot = field(default_factory=ZwaveSnapshot)
 
     def apply_message(self, root_topic: str, topic: str, payload: str) -> bool:
         """Apply one MQTT message; return whether modeled state changed."""
@@ -172,6 +467,9 @@ class Gc2Snapshot:
         if not topic.startswith(prefix):
             return False
         suffix = topic[len(prefix) :]
+
+        if suffix.startswith("zwave/"):
+            return self.zwave.apply_message(suffix, payload)
 
         if suffix == "availability":
             value = payload.strip().lower() == "online"

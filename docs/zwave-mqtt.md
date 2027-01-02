@@ -2,7 +2,7 @@
 
 Z-Wave devices need panel firmware that answers the `zwb_` console commands. Stock GC2 firmware doesn't, and then none of these topics exist except `zwave/status`.
 
-All topics are below the bridge's root topic, `<base>/<device>/`. Node numbers in topics have three digits. All topics are retained except `zwave/set`.
+All topics are below the bridge's root topic, `<base>/<device>/`. Node numbers in topics have three digits. All topics are retained except `zwave/set` and `zwave/ping`.
 
 The bridge's `manifest` has `"zwave":true` in its `capabilities`. Without it, ignore every `zwave/` topic: older bridge firmware leaves retained ones behind.
 
@@ -80,6 +80,19 @@ Not retained. One command per message, for all devices:
 - The message is read strictly: unknown or repeated keys, and `1` instead of `true`, are refused.
 - Lock commands go ahead of other waiting commands, but never ahead of an earlier one for the same device.
 - Up to 32 commands can wait. When the queue is full, a lock command takes the place of the last other command, which ends as `failed` with `busy`. Further ones are refused with `busy`.
+
+## `zwave/ping`
+
+Not retained. Asks one device for its current state, for example to bring a device back that the panel has marked as failed:
+
+```json
+{"node":20}
+```
+
+- It is read as strictly as `zwave/set`, and ignored for an unknown node, while `available` or `control` is `false`, and for 5 seconds after the last ping of the same node.
+- There is no answer of its own, and nothing in `command_status`. A device that answers shows up in its `state` and `availability`. No answer changes nothing.
+- It works while the device is `offline`. Only send it when a person asks for it, never on a timer: it uses up lock batteries.
+- The panel sends nothing to a sleeping battery device.
 
 ## `zwave/command_status`
 

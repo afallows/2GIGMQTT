@@ -11,7 +11,8 @@ All topics are below the bridge's root topic, `<base>/<device>/`. Node numbers i
  "device_count":2,"nodes":[5,20],"lists":4,"damaged_records":0,"lost_pushes":0}
 ```
 
-- `supported`: `true`, `false`, or `null` while the bridge doesn't know yet.
+- `supported`: `true`, `false`, or `null` while the bridge doesn't know yet. It can go back to `false` when a panel stops answering; its devices are kept.
+- `interface` and `panel_build` are `0` until the panel has answered.
 - `available`: the first complete list has arrived and the bridge can still talk to the panel. `false` in listen-only mode, during passthrough, while the panel restarts, and while its debug access is locked. When `false`, every Z-Wave entity is unavailable.
 - `control`: the panel accepts Z-Wave commands.
 - `nodes`: every node the bridge knows. Ignore retained topics of other nodes, and remove their entities, but only while `available` is `true`.
@@ -72,8 +73,9 @@ Not retained. One command per message, for all devices:
 ```
 
 - `property` is `on`, `level`, `lock`, `mode`, `fan`, `heat` or `cool`. `value` has the type from the table above.
-- `channel` is `0` unless the device has relays. `request_id` is optional, up to 32 characters from `A-Z a-z 0-9 - _`.
+- `channel` is `0` unless the device has relays, and may be left out. `request_id` is optional, up to 32 characters from `A-Z a-z 0-9 - _`.
 - A command is never carried out late. If it is still waiting after 10 seconds (lock) or 30 seconds (everything else), it is dropped and reported as `expired`. Commands go out at most once a second, so 20 devices at once take about 20 seconds.
+- The message is read strictly: unknown or repeated keys, and `1` instead of `true`, are refused.
 - Up to 32 commands can wait. Further ones are refused with `busy`.
 
 ## `zwave/command_status`
@@ -91,7 +93,7 @@ Not retained. One command per message, for all devices:
 | `no_answer` | Nothing came back. **The device may still have acted** |
 | `expired` | Dropped before it was sent |
 
-Every accepted `zwave/set` message ends with exactly one `done`, `failed`, `no_answer` or `expired`, also when the panel or the bridge connection restarts meanwhile. Only a restart of the bridge itself can lose it. `request_id` is returned unchanged.
+Every accepted `zwave/set` message ends with exactly one `done`, `failed`, `no_answer` or `expired`, also when the panel or the bridge connection restarts meanwhile. Only a restart of the bridge, or more than 80 commands at once, can lose it. `request_id` is returned unchanged.
 
 | `reason` | Meaning |
 |---|---|
@@ -105,8 +107,8 @@ Every accepted `zwave/set` message ends with exactly one `done`, `failed`, `no_a
 | `not_controllable` | The panel can only show this device |
 | `dead` | The panel has marked the device as failed |
 | `late` | The panel got to the command too late and didn't run it |
-| `device` | The device refused or reported a failure |
-| `damaged` | The command was damaged on the way twice |
+| `device` | The device refused or reported a failure, or the panel gave a reason the bridge doesn't know |
+| `damaged` | The command was damaged on the way, and repeating it didn't help or came too late |
 | `restart` | The panel restarted before answering |
 
 `no_answer` has an empty reason, or `restart`. A command that was sent when the panel restarted always ends in `no_answer`, because the device may already have acted. `failed` therefore means the panel answered, or the command never left the bridge.

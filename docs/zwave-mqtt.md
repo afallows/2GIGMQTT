@@ -105,10 +105,12 @@ Not retained. Checks whether one device answers, for example to bring a device b
 | `sent` | On its way to the panel |
 | `answered` | The device received the ping. This doesn't prove that it would obey a command |
 | `no_answer` | The device didn't answer |
-| `failed` | The ping was not sent to the device; see `reason`, with the same words as in `command_status` |
+| `failed` | The ping was not sent to the device, or its result was lost; see `reason`, with the same words as in `command_status` |
 | `unknown` | This panel build can't tell, and nothing came from the device within 5 seconds |
 
 Every `zwave/ping` message that isn't empty ends with exactly one `answered`, `no_answer`, `failed` or `unknown`. A message that can't be read has `node` `0` and the reason `invalid`. Only a restart of the bridge, or a flood of messages, can lose it.
+
+If the panel restarts before the result is known, the ping ends as `failed` with the reason `restart`. If the console locks or USB passthrough starts, the reason is `unavailable`. Neither says anything about the device.
 
 Panel builds from 20011 ping the device themselves. With older builds the bridge asks the device for its state instead: a new report from the device means `answered`, and silence means `unknown`, because a device that answers without a change looks the same.
 

@@ -48,6 +48,17 @@
           }
         }
       }
+    },
+    "sensor": {
+      "zwave_last_ping": {
+        "name": "Last ping",
+        "state": {
+          "answered": "Answered",
+          "no_answer": "No answer",
+          "failed": "Failed",
+          "not_reported": "Panel can't tell"
+        }
+      }
     }
   },
   "exceptions": {
@@ -107,6 +118,27 @@
     },
     "zwave_no_report": {
       "message": "{name}: the bridge never reported how the command ended. The device may still have acted, so check it before trying again."
+    },
+    "zwave_ping_no_answer": {
+      "message": "{name} did not answer."
+    },
+    "zwave_ping_busy": {
+      "message": "{name}: a ping is already running or has just ended, or the panel is busy. Nothing was sent. Try again in a few seconds."
+    },
+    "zwave_ping_restart": {
+      "message": "{name}: the panel restarted before the result of the ping was known. Try again."
+    },
+    "zwave_ping_failed": {
+      "message": "{name}: the ping was not sent to the device."
+    },
+    "zwave_ping_failed_reason": {
+      "message": "{name}: the ping was not sent to the device ({reason})."
+    },
+    "zwave_ping_no_report": {
+      "message": "{name}: the bridge didn't report a result for the ping. Older bridge firmware never does."
+    },
+    "zwave_ping_connection_lost": {
+      "message": "{name}: Home Assistant lost its connection to the MQTT broker before the result of the ping arrived. Try again once it is back."
     },
     "zwave_stopped": {
       "message": "The integration stopped before the Z-Wave command ended. The device may still have acted."

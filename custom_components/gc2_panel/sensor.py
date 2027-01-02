@@ -10,11 +10,12 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, Sen
 from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfElectricPotential
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.restore_state import ExtraStoredData, RestoreEntity
 
 from . import Gc2ConfigEntry
 from .entity import Gc2Entity
-from .models import Gc2Snapshot
-from .zwave import Gc2ZwaveEntity, async_add_zwave_entities
+from .models import ZWAVE_PING_RESULTS, Gc2Snapshot
+from .zwave import Gc2ZwaveEntity, Gc2ZwavePingEntity, async_add_zwave_entities
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +96,7 @@ async def async_setup_entry(
 
     add_new_users()
     entry.async_on_unload(coordinator.async_add_listener(add_new_users))
-    async_add_zwave_entities(entry, async_add_entities, {"battery": Gc2ZwaveBattery})
+    async_add_zwave_entities(entry, async_add_entities, {"battery": Gc2ZwaveBattery, "last_ping": Gc2ZwaveLastPing})
 
 
 class Gc2ValueSensor(Gc2Entity, SensorEntity):
@@ -153,6 +154,72 @@ class Gc2ZwaveBattery(Gc2ZwaveEntity, SensorEntity):
             "node": self.key.node,
             "low_battery_warning": self._value("bat") == "low",
             "source": self.zwave.source(self.key.node, 0, "bat"),
+        }
+
+
+class _PingResult(ExtraStoredData):
+    """How a device's last ping ended, kept over restarts.
+
+    The entity's own stored state won't do: it may have been unavailable. The
+    device is stored too, because another one can take over the entity id.
+    """
+
+    def __init__(self, device: str, result: tuple[str, str] | None) -> None:
+        self.device = device
+        self.result = result
+
+    def as_dict(self) -> dict[str, Any]:
+        result, reason = self.result or (None, "")
+        return {"device": self.device, "result": result, "reason": reason}
+
+
+class Gc2ZwaveLastPing(Gc2ZwavePingEntity, RestoreEntity, SensorEntity):
+    """How the last ping of a device ended, whoever sent it."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(ZWAVE_PING_RESULTS.values())
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_icon = "mdi:radar"
+    _attr_translation_key = "zwave_last_ping"
+
+    def __init__(self, coordinator, key) -> None:
+        super().__init__(coordinator, key)
+        self._result: tuple[str, str] | None = None
+        self._remember_result()
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        stored = await self.async_get_last_extra_data()
+        # What the bridge still has is at least as new as what was stored.
+        self._remember_result()
+        if self._result is not None or stored is None:
+            return
+        data = stored.as_dict()
+        if data.get("device") == self.unique_id and data.get("result") in self.options:
+            self._result = (data["result"], str(data.get("reason") or ""))
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData:
+        return _PingResult(self.unique_id, self._result)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._remember_result()
+        super()._handle_coordinator_update()
+
+    def _remember_result(self) -> None:
+        if self.zwave.has_entity(self.key):
+            self._result = self.zwave.pings.get(self.key.node, self._result)
+
+    @property
+    def native_value(self) -> str | None:
+        return self._result[0] if self._result else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "node": self.key.node,
+            "reason": (self._result[1] if self._result else "") or None,
         }
 
 

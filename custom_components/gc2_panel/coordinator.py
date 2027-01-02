@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Container
 import json
 import logging
 from typing import Any
@@ -17,7 +18,12 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import DOMAIN, ZWAVE_COMMAND_TIMEOUT
-from .models import Gc2Snapshot, zwave_command_error
+from .models import (
+    ZWAVE_PING_RESULTS,
+    Gc2Snapshot,
+    zwave_command_error,
+    zwave_ping_error,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,7 +72,9 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
         # Unique ids of the Z-Wave entities that exist in this session.
         self.zwave_entities: set[str] = set()
         self.bridge_device_id: str | None = None
+        # Commands and pings waiting for their end, by request id.
         self._zwave_requests: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._zwave_pings: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
     async def async_start(self) -> None:
         """Wait for MQTT and subscribe to the complete bridge inventory."""
@@ -88,6 +96,11 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
         automations, which a restarting broker should not do. After a long
         absence the states are old until the retained ones have arrived.
         """
+        if not connected:
+            # Their results may be missed, and a ping can simply be repeated.
+            for ping in self._zwave_pings.values():
+                if not ping.done():
+                    ping.set_result({"status": "connection_lost"})
         if self._cancel_mqtt_change is not None:
             self._cancel_mqtt_change()
             self._cancel_mqtt_change = None
@@ -112,8 +125,14 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
         if isinstance(payload, bytes):
             payload = payload.decode("utf-8", errors="replace")
         if message.topic == f"{self.root_topic}/zwave/command_status":
-            self._zwave_command_status(str(payload))
+            self._zwave_ended(
+                self._zwave_requests,
+                str(payload),
+                ("done", "failed", "no_answer", "expired"),
+            )
             return
+        if message.topic == f"{self.root_topic}/zwave/ping_status":
+            self._zwave_ended(self._zwave_pings, str(payload), ZWAVE_PING_RESULTS)
         if self.data.apply_message(self.root_topic, message.topic, str(payload)):
             self.async_set_updated_data(self.data)
 
@@ -144,18 +163,23 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
         )
 
     @callback
-    def _zwave_command_status(self, payload: str) -> None:
-        """Hand the end of a command to whoever waits for it."""
+    def _zwave_ended(
+        self,
+        requests: dict[str, asyncio.Future[dict[str, Any]]],
+        payload: str,
+        final: Container[str],
+    ) -> None:
+        """Hand the end of a command or ping to whoever waits for it."""
         try:
             status = json.loads(payload)
         except ValueError:
             return
         if not isinstance(status, dict):
             return
-        request = self._zwave_requests.get(str(status.get("request_id")))
+        request = requests.get(str(status.get("request_id")))
         if request is None or request.done():
             return
-        if status.get("status") in ("done", "failed", "no_answer", "expired"):
+        if str(status.get("status")) in final:
             request.set_result(status)
 
     async def async_zwave_command(
@@ -166,37 +190,59 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
         It is sent once and never repeated: after silence the device may still
         have acted. The new state only ever comes from the state topic.
         """
-        request_id = uuid.uuid4().hex
-        request: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
-        self._zwave_requests[request_id] = request
         try:
-            await self.async_publish(
+            status = await self._async_zwave_request(
+                self._zwave_requests,
                 "zwave/set",
-                json.dumps(
-                    {
-                        "node": node,
-                        "channel": channel,
-                        "property": prop,
-                        "value": value,
-                        "request_id": request_id,
-                    },
-                    separators=(",", ":"),
-                ),
+                {"node": node, "channel": channel, "property": prop, "value": value},
             )
-            async with asyncio.timeout(ZWAVE_COMMAND_TIMEOUT):
-                status = await request
         except TimeoutError as err:
             raise zwave_error("zwave_no_report", name) from err
-        finally:
-            self._zwave_requests.pop(request_id, None)
         reason = str(status.get("reason") or "")
         error = zwave_command_error(str(status["status"]), reason)
         if error is not None:
             raise zwave_error(error, name, reason)
 
+    async def async_zwave_ping(self, name: str, node: int) -> None:
+        """Ping one Z-Wave device; raise an error unless it may have worked."""
+        try:
+            status = await self._async_zwave_request(
+                self._zwave_pings, "zwave/ping", {"node": node}
+            )
+        except TimeoutError as err:
+            raise zwave_error("zwave_ping_no_report", name) from err
+        if status["status"] == "connection_lost":
+            raise zwave_error("zwave_ping_connection_lost", name)
+        reason = str(status.get("reason") or "")
+        error = zwave_ping_error(str(status["status"]), reason)
+        if error is not None:
+            raise zwave_error(error, name, reason)
+
+    async def _async_zwave_request(
+        self,
+        requests: dict[str, asyncio.Future[dict[str, Any]]],
+        suffix: str,
+        message: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Publish a message and return the final status with its request id."""
+        request_id = uuid.uuid4().hex
+        request: asyncio.Future[dict[str, Any]] = self.hass.loop.create_future()
+        requests[request_id] = request
+        try:
+            await self.async_publish(
+                suffix,
+                json.dumps(
+                    message | {"request_id": request_id}, separators=(",", ":")
+                ),
+            )
+            async with asyncio.timeout(ZWAVE_COMMAND_TIMEOUT):
+                return await request
+        finally:
+            requests.pop(request_id, None)
+
     async def async_stop(self) -> None:
         """Release the MQTT subscription."""
-        for request in self._zwave_requests.values():
+        for request in (*self._zwave_requests.values(), *self._zwave_pings.values()):
             if not request.done():
                 request.set_exception(zwave_error("zwave_stopped"))
         if self._unsubscribe is not None:

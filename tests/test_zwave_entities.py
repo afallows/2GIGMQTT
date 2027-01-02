@@ -3,6 +3,7 @@
 import asyncio
 from datetime import timedelta
 import json
+import re
 
 import pytest
 
@@ -163,6 +164,7 @@ def zwave_entities(hass, *, pings: bool = False) -> set[str]:
         for entity in er.async_get(hass).entities.values()
         if entity.unique_id.startswith(ZWAVE_ID)
         and entity.unique_id.endswith("_ping") == pings
+        and not entity.unique_id.endswith("_last_ping")
     }
 
 
@@ -479,10 +481,23 @@ async def test_ping_an_offline_device(hass, bridge) -> None:
     assert entity.entity_category == "diagnostic"
     assert entity.device_id == zwave_device(hass, 5, "switch").id
 
-    await press(hass, "button.porch_light_ping")
+    await ping(bridge, "button.porch_light_ping", "answered")
     [call] = bridge.mqtt.async_publish.call_args_list
-    assert call.args[:4] == (f"{ROOT}/zwave/ping", '{"node":5}', 0, False)
+    assert call.args[0] == f"{ROOT}/zwave/ping"
+    assert call.args[2:4] == (0, False)
+    message = json.loads(call.args[1])
+    assert message.pop("request_id")
+    assert message == {"node": 5}
     assert bridge.state("switch.porch_light") == "unavailable"
+    state = hass.states.get("sensor.porch_light_last_ping")
+    assert state.state == "answered"
+    assert state.attributes["friendly_name"] == "Porch Light Last ping"
+    assert state.attributes["options"] == [
+        "answered", "no_answer", "failed", "not_reported",
+    ]
+    entity = er.async_get(hass).async_get("sensor.porch_light_last_ping")
+    assert entity.entity_category == "diagnostic"
+    assert entity.device_id == zwave_device(hass, 5, "switch").id
 
     # A device the panel can only show can still be asked.
     await bridge.config(5, "switch", name="Porch Light", controllable=False)
@@ -521,6 +536,189 @@ async def test_ping_needs_the_bridge_and_control(hass, bridge) -> None:
     assert not usable()
 
 
+async def start_ping(bridge, entity_id="button.device_5_ping"):
+    """Press a ping button; return the waiting task and its request id."""
+    calls = bridge.mqtt.async_publish.call_args_list
+    before = len(calls)
+    task = asyncio.create_task(press(bridge.hass, entity_id))
+    for _ in range(20):
+        if len(calls) > before or task.done():
+            break
+        await asyncio.sleep(0)
+    assert len(calls) == before + 1
+    return task, json.loads(calls[-1].args[1])["request_id"]
+
+
+def ping_status(bridge, request_id, status, reason="", *, node=5, retain=False) -> None:
+    async_fire_mqtt_message(
+        bridge.hass,
+        f"{ROOT}/zwave/ping_status",
+        json.dumps(
+            {"request_id": request_id, "node": node, "status": status, "reason": reason}
+        ),
+        retain=retain,
+    )
+
+
+async def ping(bridge, entity_id, status, reason="") -> None:
+    """Press a ping button and let the bridge report this result."""
+    task, request_id = await start_ping(bridge, entity_id)
+    ping_status(bridge, request_id, "sent")
+    await asyncio.sleep(0)
+    assert not task.done()
+    ping_status(bridge, request_id, status, reason)
+    async with asyncio.timeout(1):
+        await task
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "text", "state"),
+    [
+        ("no_answer", "", "^Device 5 did not answer$", "no_answer"),
+        ("no_answer", "restart", "panel restarted", "no_answer"),
+        ("failed", "unavailable", "can't be reached", "failed"),
+        ("failed", "brand_new", r"not sent to the device \(brand_new\)", "failed"),
+        ("failed", "", "not sent to the device", "failed"),
+        ("failed", "busy", "already running.*Try again", "unknown"),
+        ("unknown", "", None, "not_reported"),
+    ],
+)
+async def test_ping_results(hass, bridge, status, reason, text, state) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    assert bridge.state("sensor.device_5_last_ping") == "unknown"
+    if text is None:
+        await ping(bridge, "button.device_5_ping", status, reason)
+    else:
+        with pytest.raises(HomeAssistantError) as error:
+            await ping(bridge, "button.device_5_ping", status, reason)
+        assert re.search(text, str(error.value))
+    await hass.async_block_till_done()
+    sensor = hass.states.get("sensor.device_5_last_ping")
+    assert sensor.state == state
+    expected = reason if state == "failed" or reason == "restart" else ""
+    assert sensor.attributes["reason"] == (expected or None)
+
+
+async def test_two_pings_at_once(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    first, first_id = await start_ping(bridge)
+    second, second_id = await start_ping(bridge)
+    assert first_id != second_id
+    ping_status(bridge, first_id, "answered")
+    ping_status(bridge, second_id, "failed", "busy")
+    async with asyncio.timeout(1):
+        await first
+        with pytest.raises(HomeAssistantError, match="already running"):
+            await second
+    await hass.async_block_till_done()
+    # The refused one doesn't hide the result of the other.
+    assert bridge.state("sensor.device_5_last_ping") == "answered"
+
+
+async def test_ping_without_a_report(hass, bridge, monkeypatch) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    monkeypatch.setattr(coordinator_module, "ZWAVE_COMMAND_TIMEOUT", 0.05)
+    task, _ = await start_ping(bridge)
+    # Neither an old retained result nor someone else's ends this ping.
+    ping_status(bridge, "old", "answered", retain=True)
+    ping_status(bridge, "other", "no_answer")
+    with pytest.raises(HomeAssistantError, match="didn't report a result"):
+        await task
+    assert not bridge.entry.runtime_data._zwave_pings
+
+
+async def test_broker_loss_ends_a_ping(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    task, request_id = await start_ping(bridge)
+    bridge.mqtt.connected = False
+    async_dispatcher_send(hass, mqtt.MQTT_CONNECTION_STATE, False)
+    async with asyncio.timeout(1):
+        with pytest.raises(HomeAssistantError, match="lost its connection"):
+            await task
+
+    # The result is retained, so the sensor still gets it.
+    bridge.mqtt.connected = True
+    async_dispatcher_send(hass, mqtt.MQTT_CONNECTION_STATE, True)
+    ping_status(bridge, request_id, "no_answer", retain=True)
+    await hass.async_block_till_done()
+    assert bridge.state("sensor.device_5_last_ping") == "no_answer"
+
+
+async def test_unloading_ends_a_ping(hass, bridge) -> None:
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    task, _ = await start_ping(bridge)
+    await bridge.entry.runtime_data.async_stop()
+    async with asyncio.timeout(1):
+        with pytest.raises(HomeAssistantError, match="stopped"):
+            await task
+
+
+async def test_last_ping_follows_others_and_restarts(hass, bridge) -> None:
+    sensor = "sensor.device_5_last_ping"
+    await bridge.status([5, 9])
+    await bridge.device(5, "switch", on=False)
+    await bridge.device(9, "lock", lock="locked")
+    ping_status(bridge, "someone", "no_answer")
+    await bridge.send("zwave/ping_status", {"node": 9, "status": "answered"})
+    assert bridge.state(sensor) == "no_answer"
+    assert bridge.state("sensor.device_9_last_ping") == "answered"
+    await bridge.send("zwave/005/availability", "offline")
+    assert bridge.state(sensor) == "no_answer"
+    await bridge.status([5, 9], control=False)
+    assert bridge.state(sensor) == "unavailable"
+
+    # It was unavailable at the restart, and is restored all the same.
+    await bridge.reload()
+    await bridge.device(5, "switch", on=False)
+    await bridge.status([5, 9])
+    assert bridge.state(sensor) == "no_answer"
+
+    # A retained result that arrives before the devices is newer.
+    await bridge.reload()
+    ping_status(bridge, "missed", "answered", retain=True)
+    await bridge.device(5, "switch", on=False)
+    await bridge.status([5, 9])
+    assert bridge.state(sensor) == "answered"
+
+
+async def test_last_ping_is_not_inherited(hass, mqtt_mock) -> None:
+    """Another device that gets the same entity id starts without a result."""
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State("sensor.device_5_last_ping", "answered"),
+                {
+                    "device": f"{ZWAVE_ID}_008_switch_0_last_ping",
+                    "result": "answered",
+                    "reason": "",
+                },
+            )
+        ],
+    )
+    bridge = Bridge(hass, mqtt_mock)
+    await bridge.setup()
+    await bridge.send("availability", "online")
+    await bridge.send("manifest", MANIFEST)
+    await bridge.status([5])
+    await bridge.device(5, "switch", on=False)
+    assert bridge.state("sensor.device_5_last_ping") == "unknown"
+    ping_status(bridge, "p", "answered")
+    await hass.async_block_till_done()
+    assert bridge.state("sensor.device_5_last_ping") == "answered"
+
+    # The same goes for a node number that is used for another kind.
+    await bridge.config(5, "lock")
+    assert bridge.state("sensor.device_5_last_ping") == "unknown"
+    await bridge.status([])
+    assert bridge.state("sensor.device_5_last_ping") is None
+
+
 async def test_no_ping_for_battery_sensors(hass, bridge) -> None:
     def pings() -> set[str]:
         return zwave_entities(hass, pings=True)
@@ -538,6 +736,7 @@ async def test_no_ping_for_battery_sensors(hass, bridge) -> None:
     await bridge.values(15, open=True, bat=70)
     assert pings() == {"009_lock_0_ping"}
     assert hass.states.get("button.device_15_ping") is None
+    assert hass.states.get("sensor.device_15_last_ping") is None
     assert bridge.state("binary_sensor.device_15") == "on"
     await bridge.values(15, open=False)
     assert pings() == {"009_lock_0_ping"}

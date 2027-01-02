@@ -34,8 +34,8 @@ def async_add_zwave_entities(
 ) -> None:
     """Add a platform's Z-Wave entities, now and whenever one appears.
 
-    `factories` maps a device kind to its main entity, and `battery` and `ping`
-    to those entities of every kind.
+    `factories` maps a device kind to its main entity, and `battery`, `ping`
+    and `last_ping` to those entities of every kind.
     """
     coordinator = entry.runtime_data
 
@@ -109,7 +109,7 @@ def _has_lost_its_battery_value(
     registry: er.EntityRegistry, coordinator: Gc2Coordinator, key: ZwaveEntityKey
 ) -> bool:
     """Whether a sensor to ping is known to have a battery after all."""
-    if not key.ping or key.kind != "sensor":
+    if not (key.ping or key.last_ping) or key.kind != "sensor":
         return False
     battery = ZwaveEntityKey(key.node, key.kind, battery=True)
     return (
@@ -218,8 +218,8 @@ class Gc2ZwaveEntity(Gc2Entity):
         self.key = key
         self._attr_unique_id = key.unique_id(coordinator.device_id)
         # The main entity carries the device's own name; relays are numbered.
-        # The name of a ping comes from the translations.
-        if not key.ping:
+        # The names of the ping entities come from the translations.
+        if not (key.ping or key.last_ping):
             self._attr_name = str(key.channel) if key.channel else None
 
     async def async_added_to_hass(self) -> None:
@@ -279,6 +279,20 @@ class Gc2ZwaveEntity(Gc2Entity):
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return None
         return value
+
+
+class Gc2ZwavePingEntity(Gc2ZwaveEntity):
+    """Part of pinging a device; usable while it is offline, which is the point."""
+
+    @property
+    def available(self) -> bool:
+        return (
+            self.coordinator.mqtt_available
+            and self.coordinator.data.available
+            and self.zwave.available
+            and self.zwave.status.get("control") is True
+            and self.zwave.has_entity(self.key)
+        )
 
 
 class Gc2ZwaveControlEntity(Gc2ZwaveEntity):

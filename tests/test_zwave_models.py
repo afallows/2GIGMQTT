@@ -193,10 +193,12 @@ def test_one_ping_for_each_device_that_listens() -> None:
     ).zwave
     pings = zwave.ping_keys()
     assert {key.node for key in pings} == {5, 7, 9, 15, 20}
-    assert len(pings) == 5
+    assert len(pings) == 10
+    assert sum(key.last_ping for key in pings) == 5
     assert not zwave.is_entity_gone(Key(20, "switch", ping=True))
     assert not zwave.is_entity_gone(Key(16, "sensor", ping=True))
     assert zwave.is_entity_gone(Key(14, "sensor", ping=True))
+    assert zwave.is_entity_gone(Key(14, "sensor", last_ping=True))
     assert not zwave.is_entity_gone(Key(9, "lock", ping=True))
 
 
@@ -277,11 +279,61 @@ def test_empty_messages_clear_a_node() -> None:
     assert not data.zwave.node_available(5)
 
 
+def ping_status(node, state, reason="") -> tuple[str, str]:
+    return (
+        "zwave/ping_status",
+        json.dumps(
+            {"request_id": "p", "node": node, "status": state, "reason": reason}
+        ),
+    )
+
+
+def test_last_ping_of_each_device() -> None:
+    data = build(
+        ("zwave/status", status([5, 9])),
+        ("zwave/005/config", config(5, "switch")),
+        ("zwave/009/config", config(9, "lock")),
+        ping_status(5, "answered"),
+        ping_status(9, "unknown"),
+        # Neither of these says how the device's last ping ended.
+        ping_status(5, "sent"),
+        ping_status(5, "failed", "busy"),
+        ping_status(0, "failed", "invalid"),
+        ping_status(None, "answered"),
+        ping_status(5, ["failed"]),
+        ping_status(5, "brand_new"),
+    )
+    assert data.zwave.pings == {5: ("answered", ""), 9: ("not_reported", "")}
+    topic = f"{ROOT}/zwave/ping_status"
+    for payload in ("", "no json", "[]"):
+        assert not data.apply_message(ROOT, topic, payload)
+
+    # Another device under the same number starts without a result.
+    data.apply_message(ROOT, f"{ROOT}/zwave/005/config", config(5, "lock"))
+    data.apply_message(ROOT, f"{ROOT}/zwave/status", status([5]))
+    assert data.zwave.pings == {}
+
+
+def test_every_bad_ping_has_a_message() -> None:
+    error = MODELS.zwave_ping_error
+    texts = json.loads(
+        (Path(MODELS.__file__).parent / "strings.json").read_text(encoding="utf-8")
+    )["exceptions"]
+    assert error("answered", "") is None
+    assert error("unknown", "") is None
+    assert error("no_answer", "") == "zwave_ping_no_answer"
+    assert error("no_answer", "restart") == "zwave_ping_restart"
+    assert error("failed", "busy") == "zwave_ping_busy"
+    for reason in (*MODELS.ZWAVE_FAILURE_REASONS, "", "brand_new"):
+        message = texts[error("failed", reason)]["message"]
+        assert "acted" not in message
+
+
 def test_unique_ids_ignore_names_and_read_back() -> None:
     bridge = "gc2_bridge_aabbccddeeff"
     for key in (
         Key(5, "switch"), Key(20, "switch", 2), Key(9, "lock", 0, True),
-        Key(9, "lock", ping=True),
+        Key(9, "lock", ping=True), Key(9, "lock", last_ping=True),
     ):
         assert MODELS.parse_zwave_unique_id(bridge, key.unique_id(bridge)) == key
         assert MODELS.parse_zwave_unique_id("other", key.unique_id(bridge)) is None

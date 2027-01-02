@@ -30,6 +30,24 @@ ZWAVE_FAILURE_REASONS = (
     "damaged",
     "restart",
 )
+# Those whose message also fits a ping.
+_ZWAVE_SHARED_PING_REASONS = (
+    "invalid",
+    "unsupported",
+    "unavailable",
+    "node",
+    "not_controllable",
+    "dead",
+    "damaged",
+)
+# How a ping can end, and the state that shows it. Home Assistant uses the
+# state `unknown` itself, for a device that was never pinged.
+ZWAVE_PING_RESULTS = {
+    "answered": "answered",
+    "no_answer": "no_answer",
+    "failed": "failed",
+    "unknown": "not_reported",
+}
 # Kinds with one entity per relay when the device has several channels.
 ZWAVE_RELAY_KINDS = ("switch", "dimmer")
 
@@ -225,6 +243,25 @@ def zwave_command_error(status: str, reason: str) -> str | None:
     return None
 
 
+def zwave_ping_error(status: str, reason: str) -> str | None:
+    """Return the message key for a ping that ended badly, else None.
+
+    `unknown` is no error: the panel just can't tell. A ping changes nothing,
+    so unlike a command it never needs a warning that the device may have acted.
+    """
+    if status not in ("no_answer", "failed"):
+        return None
+    if reason == "restart":
+        return "zwave_ping_restart"
+    if status == "no_answer":
+        return "zwave_ping_no_answer"
+    if reason == "busy":
+        return "zwave_ping_busy"
+    if reason in _ZWAVE_SHARED_PING_REASONS:
+        return f"zwave_{reason}"
+    return "zwave_ping_failed_reason" if reason else "zwave_ping_failed"
+
+
 @dataclass(frozen=True, slots=True)
 class ZwaveEntityKey:
     """What one Z-Wave entity stands for, independent of any name."""
@@ -234,12 +271,15 @@ class ZwaveEntityKey:
     channel: int = 0
     battery: bool = False
     ping: bool = False
+    last_ping: bool = False
 
     @property
     def role(self) -> str:
-        """Return `battery`, `ping`, or the kind for a main entity."""
+        """Return `battery`, `ping`, `last_ping`, or the kind for a main entity."""
         if self.battery:
             return "battery"
+        if self.last_ping:
+            return "last_ping"
         return "ping" if self.ping else self.kind
 
     def unique_id(self, bridge_id: str) -> str:
@@ -257,7 +297,8 @@ def zwave_device_identifier(bridge_id: str, node: int, kind: str) -> str:
 def parse_zwave_unique_id(bridge_id: str, unique_id: str) -> ZwaveEntityKey | None:
     """Return the key behind a unique id of this bridge's Z-Wave entities."""
     match = re.fullmatch(
-        rf"{re.escape(bridge_id)}_zwave_(\d{{3}})_([a-z]+)_(\d+)(_battery|_ping)?",
+        rf"{re.escape(bridge_id)}_zwave_(\d{{3}})_([a-z]+)_(\d+)"
+        r"(_battery|_ping|_last_ping)?",
         unique_id,
     )
     if match is None:
@@ -268,6 +309,7 @@ def parse_zwave_unique_id(bridge_id: str, unique_id: str) -> ZwaveEntityKey | No
         int(match[3]),
         battery=match[4] == "_battery",
         ping=match[4] == "_ping",
+        last_ping=match[4] == "_last_ping",
     )
 
 
@@ -293,6 +335,8 @@ class ZwaveSnapshot:
     # Values by node and channel; channel 0 is the whole device.
     states: dict[tuple[int, int], dict[str, Any]] = field(default_factory=dict)
     online: dict[int, bool] = field(default_factory=dict)
+    # Result and reason of each device's last ping.
+    pings: dict[int, tuple[str, str]] = field(default_factory=dict)
 
     @property
     def available(self) -> bool:
@@ -409,14 +453,15 @@ class ZwaveSnapshot:
         return keys - self.undecided_keys()
 
     def ping_keys(self) -> set[ZwaveEntityKey]:
-        """Return the devices that can be pinged, one key for each.
+        """Return the button and the result of each device that can be pinged.
 
         A sensor has to wait for its first values: until then nobody knows
         whether it runs on a battery.
         """
         return {
-            ZwaveEntityKey(node, self.kind(node) or "other", ping=True)
+            ZwaveEntityKey(node, self.kind(node) or "other", **{role: True})
             for node in self.configs
+            for role in ("ping", "last_ping")
             if self.supported
             and self.has_node(node)
             and not self.sleeps(node)
@@ -447,7 +492,7 @@ class ZwaveSnapshot:
             return True
         if not self.available or key.node not in self.configs or key.battery:
             return False
-        if key.ping:
+        if key.ping or key.last_ping:
             return self.sleeps(key.node)
         return key.channel == 0 and key not in self._main_keys(key.node)
 
@@ -458,7 +503,14 @@ class ZwaveSnapshot:
             if value is None or value == self.status:
                 return False
             self.status = value
+            if self.available and (nodes := self.nodes) is not None:
+                # A new device may get the number of a removed one.
+                for node in set(self.pings) - set(nodes):
+                    del self.pings[node]
             return True
+
+        if suffix == "zwave/ping_status":
+            return self._apply_ping(payload)
 
         if match := _ZWAVE_CHANNEL_TOPIC.fullmatch(suffix):
             return self._apply_state((int(match[1]), int(match[2])), payload)
@@ -484,7 +536,38 @@ class ZwaveSnapshot:
         config = _json_object(payload)
         if config is None or config == self.configs.get(node):
             return False
+        old_kind = self.kind(node)
         self.configs[node] = config
+        if old_kind not in (None, self.kind(node)):
+            self.pings.pop(node, None)
+        return True
+
+    def _apply_ping(self, payload: str) -> bool:
+        """Keep how the last ping of a device ended, whoever sent it.
+
+        The topic is retained, so this also catches up after an absence. A
+        ping refused with `busy` is skipped: another one is running or has
+        just ended, and that one says something about the device.
+        """
+        message = _json_object(payload) if payload else None
+        if message is None:
+            return False
+        node, status = message.get("node"), message.get("status")
+        reason = message.get("reason")
+        if not isinstance(reason, str):
+            reason = ""
+        if (
+            _number(node) is None
+            or node <= 0
+            or not isinstance(status, str)
+            or status not in ZWAVE_PING_RESULTS
+            or (status == "failed" and reason == "busy")
+        ):
+            return False
+        result = (ZWAVE_PING_RESULTS[status], reason)
+        if result == self.pings.get(node):
+            return False
+        self.pings[node] = result
         return True
 
     def _apply_state(self, key: tuple[int, int], payload: str) -> bool:

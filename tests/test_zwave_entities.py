@@ -27,6 +27,7 @@ from custom_components.gc2_panel import (
     coordinator as coordinator_module,
     light as light_module,
 )
+from custom_components.gc2_panel.climate import Gc2ZwaveThermostat
 from custom_components.gc2_panel.const import DOMAIN
 
 BRIDGE = "gc2_bridge_aabbccddeeff"
@@ -623,6 +624,48 @@ async def thermostat(bridge, capabilities=CAPABILITIES, **entries) -> None:
             | entries
         ),
     )
+
+
+def test_thermostat_serves_old_and_new_home_assistant() -> None:
+    """Home Assistant 2026.11 renamed these; each version reads its own names."""
+    members = vars(Gc2ZwaveThermostat)
+    for name in (
+        "temperature_unit", "current_temperature", "target_temperature",
+        "target_temperature_low", "target_temperature_high",
+    ):
+        assert members[name] is members[f"native_{name}"], name
+
+
+@pytest.mark.parametrize("units", [METRIC_SYSTEM, US_CUSTOMARY_SYSTEM])
+@pytest.mark.parametrize("panel", ["F", "C"])
+async def test_thermostat_units(hass, bridge, units, panel) -> None:
+    """The same temperatures, whatever unit either side uses."""
+    hass.config.units = units
+    values = {
+        "F": {"temp": 68.0, "heat": 59.0, "cool": 77.0},
+        "C": {"temp": 20.0, "heat": 15.0, "cool": 25.0},
+    }
+    expected = values["C" if units is METRIC_SYSTEM else "F"]
+    limits = {"min": None, "max": None, "step": None}
+    await thermostat(
+        bridge,
+        {"mode": ["heat", "auto"], "heat": limits, "cool": limits},
+        unit=panel, mode="auto", **values[panel],
+    )
+    shown = hass.states.get("climate.device_30").attributes
+    assert shown["current_temperature"] == expected["temp"]
+    assert shown["target_temp_low"] == expected["heat"]
+    assert shown["target_temp_high"] == expected["cool"]
+    commands = await bridge.call(
+        "climate", "set_temperature", "climate.device_30", DONE, DONE,
+        target_temp_low=expected["heat"], target_temp_high=expected["cool"],
+    )
+    assert {item["property"]: item["value"] for item in commands} == {
+        "heat": values[panel]["heat"], "cool": values[panel]["cool"],
+    }
+    await bridge.values(30, unit=panel, mode="heat", heat=values[panel]["heat"])
+    shown = hass.states.get("climate.device_30").attributes
+    assert shown["temperature"] == expected["heat"]
 
 
 async def test_thermostat_state(hass, bridge) -> None:

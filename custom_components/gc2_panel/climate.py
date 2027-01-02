@@ -114,7 +114,7 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
         return None if self._unit is None else self._number(prop)
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         return self._unit or self.hass.config.units.temperature_unit
 
     @property
@@ -137,7 +137,7 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
         return features
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         return self._temperature("temp")
 
     @property
@@ -178,20 +178,28 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
         return value if isinstance(value, str) else None
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the setpoint of the current mode when there is just one."""
         active = self._active_setpoints(self._value("mode"))
         return self._temperature(active[0]) if len(active) == 1 else None
 
     @property
-    def target_temperature_low(self) -> float | None:
+    def native_target_temperature_low(self) -> float | None:
         active = self._active_setpoints(self._value("mode"))
         return self._temperature("heat") if len(active) == 2 else None
 
     @property
-    def target_temperature_high(self) -> float | None:
+    def native_target_temperature_high(self) -> float | None:
         active = self._active_setpoints(self._value("mode"))
         return self._temperature("cool") if len(active) == 2 else None
+
+    # Home Assistant before 2026.11 reads these names. Later versions give no
+    # deprecation warning when a class has the native ones as well.
+    temperature_unit = native_temperature_unit
+    current_temperature = native_current_temperature
+    target_temperature = native_target_temperature
+    target_temperature_low = native_target_temperature_low
+    target_temperature_high = native_target_temperature_high
 
     def _shown_setpoints(self) -> tuple[str, ...]:
         return self._active_setpoints(self._value("mode")) or tuple(
@@ -201,7 +209,7 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
     def _shown_limit(self, limit: str, default: float) -> list[float]:
         """Return the limits of the setpoints in use, with a default for gaps."""
         fallback = TemperatureConverter.convert(
-            default, UnitOfTemperature.CELSIUS, self.temperature_unit
+            default, UnitOfTemperature.CELSIUS, self.native_temperature_unit
         )
         if self._unit is None:
             return [fallback]
@@ -210,7 +218,7 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
 
     @property
     def _units_differ(self) -> bool:
-        return self.temperature_unit != self.hass.config.units.temperature_unit
+        return self.native_temperature_unit != self.hass.config.units.temperature_unit
 
     def _widened(self, limit: float, rounder: Callable[[float], int]) -> float:
         """Move a limit outwards to the next tenth of Home Assistant's unit.
@@ -221,12 +229,12 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
         if not self._units_differ:
             return limit
         shown = self.hass.config.units.temperature_unit
-        tenths = TemperatureConverter.convert(limit, self.temperature_unit, shown) * 10
+        tenths = TemperatureConverter.convert(limit, self.native_temperature_unit, shown) * 10
         # Without the first rounding, 410.00000001 tenths would become 411.
         widened = rounder(round(tenths, 6)) / 10
         margin = 0.001 if rounder is math.ceil else -0.001
         return (
-            TemperatureConverter.convert(widened, shown, self.temperature_unit) + margin
+            TemperatureConverter.convert(widened, shown, self.native_temperature_unit) + margin
         )
 
     @property
@@ -323,7 +331,7 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
         high = self._limit(setpoint, "max")
         step = self._limit(setpoint, "step")
         if self._units_differ:
-            unit = self.temperature_unit
+            unit = self.native_temperature_unit
             # A limit that was chosen comes back slightly beside itself.
             for limit in (low, high):
                 if limit is not None and abs(value - limit) <= _ROUNDING[unit]:

@@ -184,6 +184,9 @@ void PanelBridge::releaseForPassthrough() {
 }
 
 void PanelBridge::loop() {
+    // Usually never set, since it needs a UI lag report. Keep it current once
+    // passed: after 2^31 ms (24.8 days) it would read as still to come.
+    if (deadlineReached(pollBackoffUntil_)) pollBackoffUntil_ = millis();
     processBaudDetection();
     if (baudState_ == BaudState::Validating) {
         processBaudValidation();

@@ -16,8 +16,8 @@ class Gc2Entity(CoordinatorEntity[Gc2Coordinator]):
 
     @property
     def available(self) -> bool:
-        """Report the bridge's MQTT last-will state."""
-        return self.coordinator.data.available
+        """Report the bridge's MQTT last-will state, unless it is out of date."""
+        return self.coordinator.mqtt_available and self.coordinator.data.available
 
     def _supports(self, capability: str) -> bool:
         """Whether the bridge accepts this control; older firmware always does."""

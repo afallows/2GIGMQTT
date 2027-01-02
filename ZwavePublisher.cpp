@@ -418,15 +418,23 @@ bool ZwavePublisher::nextReport(const ZwaveControl& control,
                                 Message& message) {
     ZwaveControl::Report report;
     if (!control.peekReport(report)) return false;
-    snprintf(message.topic, sizeof(message.topic), "zwave/command_status");
+    const bool ping = report.property == ZwaveProperty::Ping;
+    snprintf(message.topic, sizeof(message.topic), "zwave/%s_status",
+             ping ? "ping" : "command");
     Writer out(message);
-    out.print("{\"request_id\":\"%s\",\"node\":%u,\"channel\":%u,"
-              "\"property\":\"%s\",\"status\":\"%s\",\"reason\":\"%s\"}",
-              report.requestId, report.node, report.channel,
-              report.property == ZwaveProperty::Unknown
-                  ? ""
-                  : zwaveWord(report.property),
-              zwaveWord(report.status), zwaveWord(report.failure));
+    out.print("{\"request_id\":\"%s\",\"node\":%u,", report.requestId,
+              report.node);
+    if (!ping) {
+        out.print("\"channel\":%u,\"property\":\"%s\",", report.channel,
+                  report.property == ZwaveProperty::Unknown
+                      ? ""
+                      : zwaveWord(report.property));
+    }
+    out.print("\"status\":\"%s\",\"reason\":\"%s\"}",
+              ping && report.status == ZwaveStatus::Done
+                  ? "answered"
+                  : zwaveWord(report.status),
+              zwaveWord(report.failure));
     kind_ = Kind::Report;
     return true;
 }

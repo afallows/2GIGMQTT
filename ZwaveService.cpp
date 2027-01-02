@@ -42,8 +42,12 @@ bool ZwaveService::handleLine(const char* line, size_t length,
         }
         if (record.type == ZwaveRecordType::Ack ||
             record.type == ZwaveRecordType::Result) {
-            const uint8_t refused = control_.applyReply(record, nowMs);
-            if (refused != 0) devices_.refuseLock(refused);
+            const ZwaveControl::Outcome reply =
+                control_.applyReply(record, nowMs);
+            if (reply.refusedLock != 0) devices_.refuseLock(reply.refusedLock);
+            if (reply.answeredPing != 0) {
+                devices_.pingAnswered(reply.answeredPing);
+            }
             if (record.type == ZwaveRecordType::Ack &&
                 record.reply.reply == ZwaveReply::No &&
                 record.reply.reason == ZwaveReason::Late) {
@@ -51,16 +55,24 @@ bool ZwaveService::handleLine(const char* line, size_t length,
             }
             continue;
         }
+        // What was only read from the panel's memory proves nothing.
+        if (record.type == ZwaveRecordType::State && record.sequence != 0) {
+            control_.deviceReported(record.state.node);
+        }
         const ZwaveDevices::Outcome outcome = devices_.apply(record, nowMs);
         // Commands sent before a panel restart get no answer any more.
-        if (outcome == ZwaveDevices::Outcome::Resync) loseSync();
+        if (outcome == ZwaveDevices::Outcome::Resync) {
+            loseSync(ZwaveFailure::Restart);
+        }
         if (record.type == ZwaveRecordType::Hello) applyHello(outcome, nowMs);
     }
 }
 
-void ZwaveService::loseSync() {
-    control_.panelLost();
-    devices_.clearPings();
+void ZwaveService::loseSync(ZwaveFailure reason) {
+    const uint8_t pinged = control_.panelLost(reason);
+    if (pinged != 0 && reason != ZwaveFailure::Restart) {
+        devices_.pingLeftOpen(pinged);
+    }
     synced_ = false;
     listsBefore_ = devices_.listCount();
 }
@@ -106,7 +118,7 @@ void ZwaveService::setLink(ZwaveLink link, uint32_t nowMs) {
     helloHeard_ = false;
     clockWanted_ = false;
     clockSent_ = false;
-    loseSync();
+    loseSync(ZwaveFailure::Unavailable);
     if (link == ZwaveLink::Off) control_.cancelWaiting();
     if (link == ZwaveLink::Open) startHello(nowMs);
 }
@@ -122,8 +134,12 @@ void ZwaveService::startHello(uint32_t nowMs) {
 
 void ZwaveService::loop(uint32_t nowMs) {
     devices_.checkTimeout(nowMs);
-    devices_.checkPings(nowMs);
-    control_.loop(nowMs);
+    devices_.checkTimes(nowMs, ZwaveControl::kPingTimeoutMs);
+    const uint8_t silent = control_.loop(nowMs);
+    if (silent != 0) devices_.requestGet(silent);
+    const uint8_t back =
+        available() && controllable() ? devices_.nodeToPoll() : 0;
+    if (back != 0) control_.askState(back);
     // A read that can't go out even then, on a busy panel, gives the commands
     // another turn.
     if (!readWaiting() ||
@@ -161,20 +177,15 @@ void ZwaveService::loop(uint32_t nowMs) {
 
 // ---- Bridge to panel ----
 
-void ZwaveService::request(const char* json, size_t length, uint32_t nowMs) {
+void ZwaveService::request(const char* json, size_t length, uint32_t nowMs,
+                           bool ping) {
     ZwaveFailure reason = ZwaveFailure::None;
     if (support_ == ZwaveSupport::No || (available() && !controllable())) {
         reason = ZwaveFailure::Unsupported;
     } else if (!available()) {
         reason = ZwaveFailure::Unavailable;
     }
-    control_.request(json, length, devices_, reason, nowMs);
-}
-
-void ZwaveService::ping(const char* json, size_t length) {
-    if (!available() || !controllable()) return;
-    const uint8_t node = ZwaveControl::readPing(json, length);
-    if (node != 0 && devices_.ping(node)) control_.askState(node);
+    control_.request(json, length, devices_, reason, nowMs, ping);
 }
 
 bool ZwaveService::readWaiting() const {
@@ -193,6 +204,7 @@ const char* ZwaveService::nextCommand(uint32_t nowMs) {
         !control_.awaitingAck()) {
         return nullptr;
     }
+    if (readWaiting() && !pingFirst_ && pingNext(nowMs)) return nullptr;
     line_ = Line::Command;
     return control_.nextLine(devices_, nowMs);
 }
@@ -229,14 +241,17 @@ const char* ZwaveService::nextRead(uint32_t nowMs) {
             step_.node = node;
             return text_;
         }
-        control_.popPoll(node);
+        control_.dropPoll(node);
     }
     line_ = Line::Step;
     return buildZwaveStep(step_, text_) ? text_ : nullptr;
 }
 
 void ZwaveService::sent(uint32_t nowMs) {
-    if (line_ == Line::Step || line_ == Line::Poll) readWaitingMs_ = nowMs;
+    if (line_ == Line::Step || line_ == Line::Poll) {
+        readWaitingMs_ = nowMs;
+        pingFirst_ = true;
+    }
     switch (line_) {
         case Line::None: break;
         case Line::Hello:
@@ -253,11 +268,19 @@ void ZwaveService::sent(uint32_t nowMs) {
             stepFirst_ = false;
             break;
         case Line::Poll:
-            control_.popPoll(step_.node);
             devices_.pollSent(step_.node, nowMs);
+            if (control_.pollSent(step_.node, nowMs)) {
+                devices_.pingSent(step_.node, nowMs);
+            }
             stepFirst_ = true;
             break;
-        case Line::Command: control_.sent(nowMs); break;
+        case Line::Command: {
+            const uint8_t pinged = control_.sent(nowMs);
+            if (pinged == 0) break;
+            devices_.pingSent(pinged, nowMs);
+            pingFirst_ = false;
+            break;
+        }
     }
     line_ = Line::None;
 }

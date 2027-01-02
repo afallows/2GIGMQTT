@@ -53,9 +53,12 @@ class ZwaveService {
     const char* nextRead(uint32_t nowMs);
     void sent(uint32_t nowMs);
 
-    void request(const char* json, size_t length, uint32_t nowMs);
-    // One zwave/ping message. Nothing is reported, also not a refusal.
-    void ping(const char* json, size_t length);
+    // One zwave/set or zwave/ping message.
+    void request(const char* json, size_t length, uint32_t nowMs,
+                 bool ping = false);
+    // The next command is only a ping, which takes turns with every poll that
+    // is due instead of going first.
+    bool pingNext(uint32_t nowMs) const { return control_.pingNext(nowMs); }
     // The next regular list comes within a minute.
     void listSoon(uint32_t nowMs);
 
@@ -97,11 +100,12 @@ class ZwaveService {
     Line line_ = Line::None;
     ZwaveStep step_{ZwaveStepKind::None, 0};
     bool stepFirst_ = false;  // The last read was a poll.
+    bool pingFirst_ = false;  // No ping since the last read.
     char text_[kZwaveCommandSize]{};
 
     void startHello(uint32_t nowMs);
     void applyHello(ZwaveDevices::Outcome outcome, uint32_t nowMs);
-    void loseSync();
+    void loseSync(ZwaveFailure reason);
     void askClock(uint32_t nowMs);
     bool readWaiting() const;
 };

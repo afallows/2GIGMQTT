@@ -13,13 +13,14 @@ enum Key : uint8_t {
     kChannels, kSecurity, kReachable, kZone, kControl, kRecords, kName,
     kChannel, kProperty, kValues, kMinimum, kMaximum, kStep, kValue, kSource,
     kSequence, kOn, kOf, kCount, kNext, kPush, kLastSequence, kId, kReply,
-    kReason, kKeyCount
+    kReason, kPing, kKeyCount
 };
 const char* const kKeys[] = {
     "t",   "v",    "build", "boot", "up",  "set",  "dev",  "n",   "k",
     "ch",  "sec",  "ok",    "zone", "ctl", "nr",   "name", "c",   "p",
     "vals", "min", "max",   "step", "val", "src",  "q",    "on",  "of",
-    "cnt", "next", "push",  "lq",   "id",  "r",    "e"};
+    "cnt", "next", "push",  "lq",   "id",  "r",    "e",
+    "ping"};
 
 // Each list is in the order of its enum.
 const char* const kTypes[] = {"hello", "dev",  "cap", "st", "del",
@@ -30,7 +31,7 @@ const char* const kSecurities[] = {"none", "s0", "s2u", "s2a", "s2c"};
 const char* const kSources[] = {"rep", "poll", "old"};
 const char* const kProperties[] = {"on",   "level", "lock", "temp",
                                    "unit", "mode",  "fan",  "heat",
-                                   "cool", "open",  "bat"};
+                                   "cool", "open",  "bat",  "ping"};
 const char* const kLocks[] = {"unlocked", "locked", "jammed"};
 const char* const kUnits[] = {"C", "F"};
 const char* const kModes[] = {"off", "heat", "cool", "auto", "aux"};
@@ -44,6 +45,8 @@ constexpr uint8_t countOf(T (&)[N]) {
     return N;
 }
 static_assert(countOf(kKeys) == kKeyCount, "one name per key");
+// Without ping, which is no property of a device.
+constexpr uint8_t kDeviceProperties = countOf(kProperties) - 1;
 
 // Part of the line; data is null for a field that is missing.
 struct Text {
@@ -149,6 +152,7 @@ bool parseValue(const Text& text, ZwaveProperty property, int16_t& value) {
         case ZwaveProperty::Fan:
             value = wordValue(text, kFans, countOf(kFans));
             return true;
+        case ZwaveProperty::Ping:
         case ZwaveProperty::Unknown:
             break;
     }
@@ -319,7 +323,7 @@ ZwaveParse parseState(const Text (&fields)[kKeyCount],
         fields[kProperty].length != 0;
     if (!placed) state.channel = 0;
     const int property =
-        findWord(fields[kProperty], kProperties, countOf(kProperties));
+        findWord(fields[kProperty], kProperties, kDeviceProperties);
     state.property = property < 0 || !placed
                          ? ZwaveProperty::Unknown
                          : static_cast<ZwaveProperty>(property);
@@ -367,7 +371,7 @@ ZwaveParse parseCapability(const Text (&fields)[kKeyCount],
                         fields[kProperty].length != 0;
     if (!placed) capability.channel = 0;
     const int property =
-        findWord(fields[kProperty], kProperties, countOf(kProperties));
+        findWord(fields[kProperty], kProperties, kDeviceProperties);
     capability.property = property < 0 || !placed
                               ? ZwaveProperty::Unknown
                               : static_cast<ZwaveProperty>(property);
@@ -412,6 +416,7 @@ ZwaveParse parseCapability(const Text (&fields)[kKeyCount],
 
 bool parseHello(const Text (&fields)[kKeyCount], ZwaveHelloRecord& hello) {
     hello.control = false;
+    hello.ping = fields[kPing].is("1");
     return readNumber(fields[kVersion], 1, UINT16_MAX, hello.version) &&
            readNumber(fields[kBuild], 0, UINT32_MAX, hello.build) &&
            readNumber(fields[kBoot], 0, UINT32_MAX, hello.boot) &&
@@ -618,8 +623,8 @@ bool zwaveValueText(ZwaveProperty property, int16_t value, char* out,
 }
 
 bool parseZwaveProperty(const char* text, ZwaveProperty& property) {
-    const int index = findWord(Text{text, strlen(text)}, kProperties,
-                               countOf(kProperties));
+    const int index =
+        findWord(Text{text, strlen(text)}, kProperties, kDeviceProperties);
     if (index < 0) return false;
     property = static_cast<ZwaveProperty>(index);
     return true;

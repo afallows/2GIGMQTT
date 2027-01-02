@@ -910,8 +910,10 @@ void PanelBridge::processZwave() {
     // Hold the commands back once one is late, but let one through between two
     // late polls: a lock command doesn't live long enough to wait for several.
     const bool lagging = !deadlineReached(pollBackoffUntil_);
-    const bool pollFirst = !lagging && monitorPollLate() &&
-                           lastPollAt_ != lastPanelCommandAt_;
+    const bool pollFirst =
+        !lagging && lastPollAt_ != lastPanelCommandAt_ &&
+        (monitorPollLate() ||
+         (zwave_.pingNext(millis()) && monitorPollDue()));
     if (!pollFirst) {
         const char* command = zwave_.nextCommand(millis());
         if (command != nullptr) {

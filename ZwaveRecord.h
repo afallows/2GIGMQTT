@@ -45,6 +45,7 @@ enum class ZwaveReachable : uint8_t { No, Yes, Unknown };
 enum class ZwaveSource : uint8_t { Reported, Polled, Old };
 enum class ZwaveProperty : uint8_t {
     On, Level, Lock, Temperature, Unit, Mode, Fan, Heat, Cool, Open, Battery,
+    Ping,  // Only for a command: it changes nothing. Never in a record.
     Unknown
 };
 
@@ -69,6 +70,7 @@ struct ZwaveHelloRecord {
     uint16_t version;
     uint8_t deviceCount;
     bool control;  // The panel accepts zwb_set and zwb_poll.
+    bool ping;     // It also knows the property ping.
     uint32_t build;
     uint32_t boot;
     uint32_t uptime;  // Seconds.

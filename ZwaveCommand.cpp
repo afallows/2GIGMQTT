@@ -62,6 +62,26 @@ ZwaveCheck checkValue(const ZwaveDevices& devices, uint8_t node,
     }
     return good ? ZwaveCheck::Ok : ZwaveCheck::Value;
 }
+
+ZwaveCheck checkDevice(const ZwaveDevices& devices, const ZwaveDevice& device,
+                       uint8_t channel, ZwaveProperty property,
+                       int16_t value) {
+    const uint8_t node = device.info.node;
+    if (!device.info.controllable) return ZwaveCheck::Control;
+    if (!canSet(device.info.kind, property)) return ZwaveCheck::Property;
+    const bool relay =
+        property == ZwaveProperty::On || property == ZwaveProperty::Level;
+    if (channel != 0) {
+        if (device.info.channels < 2 ||
+            devices.findValue(node, channel, property) == nullptr) {
+            return ZwaveCheck::Node;
+        }
+    } else if (relay && device.info.channels >= 2) {
+        // Channel 0 would leave it to the device which relays move.
+        return ZwaveCheck::Property;
+    }
+    return checkValue(devices, node, channel, property, value);
+}
 }  // namespace
 
 const char* zwaveWord(ZwaveCheck check) {
@@ -121,22 +141,11 @@ ZwaveCheck buildZwaveSet(const ZwaveDevices& devices, uint32_t nowMs,
     if (panel != ZwaveCheck::Ok) return panel;
     const ZwaveDevice* device = devices.findDevice(node);
     if (device == nullptr) return ZwaveCheck::Node;
-    if (!device->info.controllable) return ZwaveCheck::Control;
-    if (!canSet(device->info.kind, property)) return ZwaveCheck::Property;
-    const bool relay =
-        property == ZwaveProperty::On || property == ZwaveProperty::Level;
-    if (channel != 0) {
-        if (device->info.channels < 2 ||
-            devices.findValue(node, channel, property) == nullptr) {
-            return ZwaveCheck::Node;
-        }
-    } else if (relay && device->info.channels >= 2) {
-        // Channel 0 would leave it to the device which relays move.
-        return ZwaveCheck::Property;
-    }
-    const ZwaveCheck valueCheck =
-        checkValue(devices, node, channel, property, value);
-    if (valueCheck != ZwaveCheck::Ok) return valueCheck;
+    const ZwaveCheck check =
+        property == ZwaveProperty::Ping
+            ? (devices.hello().ping ? ZwaveCheck::Ok : ZwaveCheck::Control)
+            : checkDevice(devices, *device, channel, property, value);
+    if (check != ZwaveCheck::Ok) return check;
 
     uint32_t uptime;
     if (!devices.uptime(nowMs, uptime)) return ZwaveCheck::Clock;

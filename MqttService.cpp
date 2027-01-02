@@ -200,13 +200,10 @@ void MqttService::clearPolledTopics() {
 void MqttService::onMessage(char* topic, uint8_t* payload,
                             unsigned int length) {
     // Before the lowercasing below: the request_id has to come back unchanged.
-    if (strcmp(topic, zwaveCommandTopic_.c_str()) == 0) {
+    const bool ping = strcmp(topic, zwavePingTopic_.c_str()) == 0;
+    if (ping || strcmp(topic, zwaveCommandTopic_.c_str()) == 0) {
         bridge_.zwave().request(reinterpret_cast<const char*>(payload), length,
-                                millis());
-        return;
-    }
-    if (strcmp(topic, zwavePingTopic_.c_str()) == 0) {
-        bridge_.zwave().ping(reinterpret_cast<const char*>(payload), length);
+                                millis(), ping);
         return;
     }
     String message;

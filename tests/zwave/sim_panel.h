@@ -62,6 +62,7 @@ struct SimDevice {
     std::string security = "s2a";
     bool refusesAll = false;  // A lock without encryption: no ctl, and e=prop.
     bool present = false;     // Answers a poll, and a command while ok=0.
+    bool answersPing = true;
 };
 
 class SimPanel {
@@ -70,6 +71,10 @@ class SimPanel {
     bool locked = false;
     bool control = true;
     int build = 20010;  // From 20011 it also tries devices with ok=0.
+    bool ping = false;  // Knows the property ping.
+    std::vector<int> pinged;
+    std::map<int, uint32_t> pingEnds;  // Of the last one for each node.
+    int overlappingPings = 0;
     uint32_t boot = 37;
     uint32_t startedMs = 0;
     size_t pageLength = 300;  // Short, to get several pages.
@@ -80,6 +85,7 @@ class SimPanel {
     int loseResults = 0;
     int damageCommands = 0;
     int refuseIds = 0;  // Answer e=dup.
+    std::map<std::string, int> duplicates;  // By command id.
     int loseRecords = 0;
     bool resultFirst = false;
     bool neverAct = false;  // ack, but no res.
@@ -110,6 +116,7 @@ class SimPanel {
         sequence_ = 0;
         recent_.clear();
         output.clear();
+        pingEnds.clear();
     }
 
     void say(uint32_t at, const std::string& line) {
@@ -156,6 +163,7 @@ class SimPanel {
                           std::to_string(boot) + " up=" +
                           std::to_string(uptime(at) - lateMs / 1000) +
                           " set=" + (control ? "1" : "0") +
+                          (ping ? " ping=1" : "") +
                           " dev=" + std::to_string(devices.size())));
     }
 
@@ -305,14 +313,26 @@ class SimPanel {
         std::vector<std::string>& answers = recent_.back().answers;
         const uint32_t expiry =
             static_cast<uint32_t>(strtoul(words[6].c_str(), nullptr, 10));
-        SimDevice& target = devices[atoi(words[2].c_str())];
+        const int node = atoi(words[2].c_str());
+        const bool isPing = ping && words[4] == "ping";
+        SimDevice none;
+        const bool known = devices.count(node) != 0;
+        SimDevice& target = known ? devices[node] : none;
         if (refuseIds > 0) {
             --refuseIds;
+            ++duplicates[id];
             answers.push_back(no + "dup");
         } else if (uptime(now) > expiry || expiry > uptime(now) + 60) {
             answers.push_back(no + "late");
         } else if (!refusal.empty()) {
             answers.push_back(no + refusal);
+        } else if (!known) {
+            answers.push_back(no + "node");
+        } else if (isPing ? words[3] != "0" || words[5] != "1"
+                          : words[4] == "ping") {
+            answers.push_back(no + "value");
+        } else if (isPing) {
+            answers.push_back("t=ack id=" + id + " r=ok");
         } else if (target.refusesAll) {
             answers.push_back(no + "prop");
         } else if (target.ok == 0 && build < 20011) {
@@ -321,22 +341,35 @@ class SimPanel {
             answers.push_back("t=ack id=" + id + " r=ok");
         }
         reply(answers[0], at);
+        if (isPing && answers[0].find("r=ok") != std::string::npos) {
+            const auto last = pingEnds.find(node);
+            if (last != pingEnds.end() &&
+                static_cast<int32_t>(now - last->second) < 0) {
+                ++overlappingPings;
+            }
+            pingEnds[node] = neverAct              ? now + 27000
+                             : target.answersPing ? at + resultDelayMs
+                                                  : at + 10000;
+        }
         if (answers[0].find("r=ok") == std::string::npos || neverAct) return;
-        if (target.ok == 0) {
-            if (!target.present) {
+        if (isPing) pinged.push_back(node);
+        if (isPing ? !target.answersPing : target.ok == 0) {
+            if (isPing || !target.present) {
                 answers.push_back("t=res id=" + id + " r=time");
                 reply(answers[1], at + 10000);
                 return;
             }
-            target.ok = 1;
-            announce(atoi(words[2].c_str()), at + 100);
         }
-        if (resultWord == "ok") ++ran[id];
+        if (target.ok == 0 && resultWord == "ok") {
+            target.ok = 1;
+            announce(node, at + 100);
+        }
+        if (resultWord == "ok" && !isPing) ++ran[id];
         const std::string result = "t=res id=" + id + " r=" + resultWord;
         answers.push_back(result);
         const uint32_t done = at + resultDelayMs;
         if (resultFirst) reply(result, done);
-        if (resultWord == "ok") {
+        if (resultWord == "ok" && !isPing) {
             ++operated;
             change(atoi(words[2].c_str()), atoi(words[3].c_str()), words[4],
                    words[5], done + 5);

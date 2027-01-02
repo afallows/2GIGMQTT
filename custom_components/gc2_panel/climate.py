@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+import math
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -26,6 +28,12 @@ from .models import zwave_snap_to_step
 from .zwave import Gc2ZwaveControlEntity, async_add_zwave_entities
 
 PRESET_AUX = "aux"
+
+# For a thermostat with another unit than Home Assistant: the steps used when
+# it does not tell its own, and how far a limit can move when it is shown in
+# tenths of the other unit.
+_DEFAULT_STEP = {UnitOfTemperature.FAHRENHEIT: 1.0, UnitOfTemperature.CELSIUS: 0.5}
+_ROUNDING = {UnitOfTemperature.FAHRENHEIT: 0.19, UnitOfTemperature.CELSIUS: 0.06}
 
 # The panel's `auto` changes over between two setpoints. Home Assistant calls
 # that heat_cool; its own `auto` is for schedules. Auxiliary heat is heating
@@ -201,12 +209,35 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
         return [fallback if value is None else value for value in limits] or [fallback]
 
     @property
+    def _units_differ(self) -> bool:
+        return self.temperature_unit != self.hass.config.units.temperature_unit
+
+    def _widened(self, limit: float, rounder: Callable[[float], int]) -> float:
+        """Move a limit outwards to the next tenth of Home Assistant's unit.
+
+        Home Assistant shows the limit in tenths and then checks the chosen
+        value against the exact one, which would refuse the limit itself.
+        """
+        if not self._units_differ:
+            return limit
+        shown = self.hass.config.units.temperature_unit
+        tenths = TemperatureConverter.convert(limit, self.temperature_unit, shown) * 10
+        # Without the first rounding, 410.00000001 tenths would become 411.
+        widened = rounder(round(tenths, 6)) / 10
+        margin = 0.001 if rounder is math.ceil else -0.001
+        return (
+            TemperatureConverter.convert(widened, shown, self.temperature_unit) + margin
+        )
+
+    @property
     def min_temp(self) -> float:
-        return min(self._shown_limit("min", DEFAULT_MIN_TEMP))
+        limit = min(self._shown_limit("min", DEFAULT_MIN_TEMP))
+        return self._widened(limit, math.floor)
 
     @property
     def max_temp(self) -> float:
-        return max(self._shown_limit("max", DEFAULT_MAX_TEMP))
+        limit = max(self._shown_limit("max", DEFAULT_MAX_TEMP))
+        return self._widened(limit, math.ceil)
 
     @property
     def target_temperature_step(self) -> float | None:
@@ -290,7 +321,15 @@ class Gc2ZwaveThermostat(Gc2ZwaveControlEntity, ClimateEntity):
     def _checked(self, setpoint: str, value: float) -> float:
         low = self._limit(setpoint, "min")
         high = self._limit(setpoint, "max")
-        fitted = zwave_snap_to_step(value, low, high, self._limit(setpoint, "step"))
+        step = self._limit(setpoint, "step")
+        if self._units_differ:
+            unit = self.temperature_unit
+            # A limit that was chosen comes back slightly beside itself.
+            for limit in (low, high):
+                if limit is not None and abs(value - limit) <= _ROUNDING[unit]:
+                    return limit
+            step = step or _DEFAULT_STEP[unit]
+        fitted = zwave_snap_to_step(value, low, high, step)
         if fitted is None:
             raise ServiceValidationError(
                 f"{self._label}: {value:.1f} is outside the {setpoint} range of "

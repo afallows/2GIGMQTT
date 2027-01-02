@@ -4,6 +4,8 @@ Z-Wave devices need panel firmware that answers the `zwb_` console commands. Sto
 
 All topics are below the bridge's root topic, `<base>/<device>/`. Node numbers in topics have three digits. All topics are retained except `zwave/set`.
 
+The bridge's `manifest` has `"zwave":true` in its `capabilities`. Without it, ignore every `zwave/` topic: older bridge firmware leaves retained ones behind.
+
 ## `zwave/status`
 
 ```json

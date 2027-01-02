@@ -48,8 +48,9 @@ def values(**entries) -> str:
     )
 
 
-def build(*messages) -> Gc2Snapshot:
+def build(*messages, manifest='{"capabilities":{"zwave":true}}') -> Gc2Snapshot:
     data = Gc2Snapshot()
+    data.apply_message(ROOT, f"{ROOT}/manifest", manifest)
     for suffix, payload in messages:
         data.apply_message(ROOT, f"{ROOT}/{suffix}", payload)
     return data
@@ -98,6 +99,28 @@ def test_leftovers_and_missing_status_create_nothing() -> None:
     assert build(
         *leftovers, ("zwave/status", '{"supported":null,"available":false}')
     ).zwave.entity_keys() == set()
+
+
+def test_bridge_firmware_has_to_offer_zwave() -> None:
+    """An older firmware leaves the topics of a newer one behind."""
+    messages = (
+        ("zwave/status", status([5])),
+        ("zwave/005/config", config(5, "switch")),
+        ("zwave/005/availability", "online"),
+    )
+    for manifest in (
+        "{}", '{"capabilities":{}}', '{"capabilities":{"zwave":false}}',
+        '{"capabilities":{"zwave":1}}', '{"capabilities":[]}',
+    ):
+        zwave = build(*messages, manifest=manifest).zwave
+        assert zwave.entity_keys() == set(), manifest
+        assert not zwave.node_available(5)
+        assert not zwave.is_device_gone(6, "switch")
+        assert not zwave.is_entity_gone(Key(6, "switch"))
+    data = build(*messages)
+    assert data.zwave.node_available(5)
+    data.apply_message(ROOT, f"{ROOT}/manifest", '{"bridge_firmware":"0.1"}')
+    assert not data.zwave.node_available(5)
 
 
 def test_relays_replace_the_whole_device() -> None:

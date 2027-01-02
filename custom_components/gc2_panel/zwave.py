@@ -17,6 +17,7 @@ from .const import DOMAIN
 from .coordinator import Gc2Coordinator, zwave_error
 from .entity import Gc2Entity
 from .models import (
+    ZWAVE_RELAY_KINDS,
     ZwaveEntityKey,
     ZwaveSnapshot,
     parse_zwave_device_identifier,
@@ -64,25 +65,45 @@ def async_add_zwave_entities(
                 factory is None
                 or key.battery != battery
                 or unique_id in coordinator.zwave_entities
+                or _is_shrunken_relay_device(registry, entry, key)
             ):
                 continue
             coordinator.zwave_entities.add(unique_id)
             new.append(factory(coordinator, key))
         if new:
-            _ensure_bridge_device(coordinator, entry)
+            # The nodes link to the bridge's device, so it has to exist.
+            coordinator.bridge_device_id = (
+                dr.async_get(coordinator.hass)
+                .async_get_or_create(
+                    config_entry_id=entry.entry_id,
+                    identifiers={(DOMAIN, coordinator.device_id)},
+                )
+                .id
+            )
             async_add_entities(new)
 
     add_new()
     entry.async_on_unload(coordinator.async_add_listener(add_new))
 
 
-def _ensure_bridge_device(
-    coordinator: Gc2Coordinator, entry: ConfigEntry[Gc2Coordinator]
-) -> None:
-    """Have the bridge's device ready for the nodes to link to."""
-    dr.async_get(coordinator.hass).async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, coordinator.device_id)},
+def _is_shrunken_relay_device(
+    registry: er.EntityRegistry,
+    entry: ConfigEntry[Gc2Coordinator],
+    key: ZwaveEntityKey,
+) -> bool:
+    """Whether a one-channel device is known to have relays.
+
+    The panel reports one channel until it has read the device completely, so
+    a whole-device entity would only be there for a moment.
+    """
+    if key.battery or key.channel or key.kind not in ZWAVE_RELAY_KINDS:
+        return False
+    bridge_id = entry.runtime_data.device_id
+    return any(
+        (known := parse_zwave_unique_id(bridge_id, entity.unique_id)) is not None
+        and (known.node, known.kind) == (key.node, key.kind)
+        and known.channel > 0
+        for entity in er.async_entries_for_config_entry(registry, entry.entry_id)
     )
 
 
@@ -103,7 +124,12 @@ def async_track_zwave_registry(
         nonlocal seen
         zwave = coordinator.data.zwave
         # Zone and state messages are frequent; the device list is not.
-        current = (coordinator.data.available, zwave.status, dict(zwave.configs))
+        current = (
+            coordinator.data.available,
+            zwave.supported,
+            zwave.status,
+            dict(zwave.configs),
+        )
         if current == seen:
             return
         seen = current
@@ -180,6 +206,20 @@ class Gc2ZwaveEntity(Gc2Entity):
         # The main entity carries the device's own name; relays are numbered.
         self._attr_name = str(key.channel) if key.channel else None
 
+    async def async_added_to_hass(self) -> None:
+        """Show the device as reached through the bridge.
+
+        `via_device` in the device info ends with Home Assistant 2027.8, and
+        its replacement is unknown to older versions. This works in both.
+        """
+        await super().async_added_to_hass()
+        device = self.device_entry
+        bridge_id = self.coordinator.bridge_device_id
+        if device is not None and bridge_id not in (None, device.via_device_id):
+            dr.async_get(self.hass).async_update_device(
+                device.id, via_device_id=bridge_id
+            )
+
     @property
     def zwave(self) -> ZwaveSnapshot:
         return self.coordinator.data.zwave
@@ -194,7 +234,7 @@ class Gc2ZwaveEntity(Gc2Entity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Give each node its own device, reached through the bridge."""
+        """Give each node its own device."""
         return DeviceInfo(
             identifiers={
                 (
@@ -206,7 +246,6 @@ class Gc2ZwaveEntity(Gc2Entity):
             },
             name=self.zwave.name(self.key.node),
             model=f"Z-Wave {self.key.kind}",
-            via_device=(DOMAIN, self.coordinator.device_id),
         )
 
     def _value(self, prop: str) -> Any:

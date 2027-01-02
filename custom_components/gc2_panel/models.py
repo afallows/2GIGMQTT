@@ -31,7 +31,7 @@ ZWAVE_FAILURE_REASONS = (
     "restart",
 )
 # Kinds with one entity per relay when the device has several channels.
-_ZWAVE_RELAY_KINDS = ("switch", "dimmer")
+ZWAVE_RELAY_KINDS = ("switch", "dimmer")
 
 PANEL_STATE_EVENT_TYPES = (
     "disarmed",
@@ -271,6 +271,9 @@ def parse_zwave_device_identifier(
 class ZwaveSnapshot:
     """Z-Wave devices of the panel, in whatever order their topics arrive."""
 
+    # Whether the bridge's manifest lists Z-Wave. Older bridge firmware leaves
+    # the retained topics of a newer one behind, which nobody updates.
+    supported: bool = False
     status: dict[str, Any] = field(default_factory=dict)
     configs: dict[int, dict[str, Any]] = field(default_factory=dict)
     # Values by node and channel; channel 0 is the whole device.
@@ -280,7 +283,7 @@ class ZwaveSnapshot:
     @property
     def available(self) -> bool:
         """Whether the bridge has a complete list and can reach the panel."""
-        return self.status.get("available") is True
+        return self.supported and self.status.get("available") is True
 
     @property
     def nodes(self) -> frozenset[int] | None:
@@ -343,7 +346,7 @@ class ZwaveSnapshot:
             # The alarm zone already has an entity for this contact.
             return set()
         channels = self.channels(node)
-        if kind in _ZWAVE_RELAY_KINDS and channels >= 2:
+        if kind in ZWAVE_RELAY_KINDS and channels >= 2:
             return {
                 ZwaveEntityKey(node, kind, channel)
                 for channel in range(1, channels + 1)
@@ -364,7 +367,8 @@ class ZwaveSnapshot:
         return {
             ZwaveEntityKey(node, "sensor")
             for node, config in self.configs.items()
-            if self.has_node(node)
+            if self.supported
+            and self.has_node(node)
             and self.kind(node) == "sensor"
             and config.get("zone") is None
         }
@@ -372,6 +376,8 @@ class ZwaveSnapshot:
     def entity_keys(self) -> set[ZwaveEntityKey]:
         """Return every entity the devices need right now."""
         keys: set[ZwaveEntityKey] = set()
+        if not self.supported:
+            return keys
         for node in self.configs:
             if not self.has_node(node):
                 continue
@@ -536,6 +542,12 @@ class Gc2Snapshot:
             if value is None or value == getattr(self, target):
                 return False
             setattr(self, target, value)
+            if target == "manifest":
+                capabilities = value.get("capabilities")
+                self.zwave.supported = (
+                    isinstance(capabilities, dict)
+                    and capabilities.get("zwave") is True
+                )
             return True
 
         if match := _TROUBLE_TOPIC.fullmatch(suffix):

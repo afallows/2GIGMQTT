@@ -658,6 +658,135 @@ static void testBrokerAway() {
           has(rig.topic("zwave/command_status"), "\"done\""));
 }
 
+// The clock reads as negative from 2^31 ms on (24.8 days) and starts again at
+// 2^32. A timer that is not refreshed for that long must not stop anything.
+static void testLongUptime() {
+    for (const bool lagged : {false, true}) {
+        hostMillis = 1000;  // The start of the bridge, when timers are 0.
+        uint64_t passed = hostMillis;
+        Rig rig;
+        rig.start();
+        if (lagged) {
+            rig.panel.say(hostMillis, "UI TIMER lag 3");
+            rig.run(90000);
+        }
+        passed = hostMillis;
+        // The days go by in leaps, with a minute of normal work in between.
+        const auto run = [&rig, &passed](uint32_t ms) {
+            const uint32_t before = hostMillis;
+            rig.run(ms);
+            passed += hostMillis - before;
+        };
+        const auto leap = [&passed](uint64_t ms) {
+            hostMillis += static_cast<uint32_t>(ms);
+            passed += ms;
+        };
+        const auto set = [&rig](const string& id, const string& command) {
+            rig.message("zwave/set",
+                        "{" + command + ",\"request_id\":\"" + id + "\"}");
+        };
+        const auto done = [](const string& id) {
+            for (const HostBroker::Message& entry : hostBroker.log) {
+                if (has(entry.payload, "\"" + id + "\"") &&
+                    has(entry.payload, "\"done\"")) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (const uint64_t limit : {1ULL << 31, 1ULL << 32}) {
+            const string name = limit == 1ULL << 31 ? "a" : "b";
+            constexpr uint64_t kLeap = 3ULL * 86400 * 1000;
+            while (passed + kLeap + 200000 < limit) {
+                leap(kLeap);
+                run(60000);
+            }
+            leap(limit - 30000 - passed);
+            run(28000);
+            // One command is under way at the limit itself.
+            set(name + "-light",
+                "\"node\":5,\"property\":\"on\",\"value\":true");
+            run(12000);
+            CHECK(passed > limit);
+            CHECK(hostMillis == static_cast<uint32_t>(passed));
+            CHECK(done(name + "-light"));
+
+            // Seven hours on, everything is due, and timers from the start of
+            // the bridge are older than half the clock.
+            leap(7 * 3600 * 1000);
+            const size_t from = rig.sent.size();
+            const size_t published = hostBroker.log.size();
+            run(90000);
+            for (const char* line :
+                 {"zone_info 1", "zones", "trouble_memory", "sounder_status",
+                  "panel_status", "alarm_memory", "panel_misc",
+                  "zwb_list 1"}) {
+                CHECK(rig.count(line, from) >= 1);
+            }
+            bool diagnostics = false;
+            for (size_t index = published; index < hostBroker.log.size();
+                 ++index) {
+                diagnostics |=
+                    hostBroker.log[index].topic == "base/test/diagnostic";
+            }
+            CHECK(diagnostics);
+            CHECK(rig.bridge.zwave().available());
+            set(name + "-door",
+                "\"node\":9,\"property\":\"lock\",\"value\":\"unlocked\"");
+            run(5000);
+            CHECK(done(name + "-door"));
+            size_t before = rig.sent.size();
+            rig.message("panel/set", "DISARM");
+            run(3000);
+            CHECK(rig.at(before).line == "disarm 0");
+
+            hostBroker.connected = false;
+            run(20000);
+            CHECK(hostBroker.connected);
+            run(10000);
+            CHECK(rig.topic("availability") == "online");
+            CHECK(has(rig.topic("zwave/status"), "\"available\":true"));
+            set(name + "-again",
+                "\"node\":5,\"property\":\"on\",\"value\":false");
+            before = rig.sent.size();
+            rig.message("panel/set", "DISARM");
+            run(8000);
+            CHECK(rig.count("disarm 0", before) == 1);
+            CHECK(done(name + "-again"));
+            // No new hello, and no second unlock, in all that time.
+            CHECK(rig.count("unlock ") == 1 && rig.count("zwb_hello") == 1);
+        }
+    }
+}
+
+// Without polls nothing has to change for weeks, and the next change must still
+// be published.
+static void testQuietWeeks() {
+    hostMillis = 1000;
+    Rig rig;
+    savedListenOnly = true;
+    rig.begin();
+    rig.run(120000);
+    const auto diagnostics = [] {
+        size_t total = 0;
+        for (const HostBroker::Message& entry : hostBroker.log) {
+            if (entry.topic == "base/test/diagnostic") ++total;
+        }
+        return total;
+    };
+    const size_t before = diagnostics();
+    CHECK(before > 0);
+    for (int leap = 0; leap < 10; ++leap) {
+        hostMillis += 3UL * 86400 * 1000;
+        rig.run(10000);
+    }
+    CHECK(hostMillis > 1UL << 31 && diagnostics() == before);
+    rig.panel.say(hostMillis, "UI TIMER lag 3");
+    rig.run(60000);
+    CHECK(diagnostics() > before);
+    CHECK(rig.sent.empty());
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const struct {
@@ -672,6 +801,8 @@ int main() {
         {"polls under load", testPollsUnderLoad}, {"re-lock", testRelock},
         {"telnet", testTelnet}, {"passthrough", testPassthrough},
         {"broker away", testBrokerAway},
+        {"long uptime", testLongUptime},
+        {"quiet weeks", testQuietWeeks},
     };
     for (const auto& test : tests) {
         const int before = failures;

@@ -367,6 +367,32 @@ static void testGluedUnlock() {
 
 // After a restart the old retained states look current as soon as the bridge is
 // online, unless the status says otherwise first.
+// The answer to the regular lock check lands inside a record and loses its
+// line end, so the record's next digits stick to the lock state.
+static void testSplitLockAnswer() {
+    const string record = simRecord("t=st n=5 c=0 p=on val=1 src=rep");
+    // Behind the marker: without it the line is no record.
+    for (size_t at = 4; at <= record.size(); ++at) {
+        hostMillis = 1000;
+        Rig rig;
+        rig.start();
+        const size_t before = rig.sent.size();
+        rig.panel.output.clear();
+        rig.runUntil([&] { return rig.count("panel_misc", before) == 1; },
+                     400000);
+        for (auto& output : rig.panel.output) {
+            if (has(output.line, "debug_lock_state")) {
+                output.line = record.substr(0, at) + "debug_lock_state 2" +
+                              record.substr(at);
+            }
+        }
+        rig.run(100);
+        rig.message("panel/set", "DISARM");
+        rig.runUntil([&] { return rig.count("disarm", before) > 0; }, 30000);
+        CHECK(rig.count("disarm", before) == 1);
+    }
+}
+
 static void testRestartStatus() {
     std::map<string, string> retained;
     std::map<string, string> flash;
@@ -796,6 +822,7 @@ int main() {
         {"start", testStart}, {"stock panel", testStock},
         {"unlock text", testUnlockText}, {"glued text", testGluedText},
         {"glued unlock", testGluedUnlock},
+        {"split lock answer", testSplitLockAnswer},
         {"restart status", testRestartStatus}, {"alarm first", testAlarmFirst},
         {"alarm in list", testAlarmInList},
         {"polls under load", testPollsUnderLoad}, {"re-lock", testRelock},

@@ -714,7 +714,8 @@ void PanelBridge::inspectPanelText(const String& line, bool mayUnlock) {
         }
         if (position < static_cast<int>(line.length())) {
             const int state = line.substring(position).toInt();
-            if (mayUnlock || state != 2) debugLockState_ = state;
+            // Digits of a damaged record may have joined it.
+            if (mayUnlock) debugLockState_ = state;
         }
     }
 

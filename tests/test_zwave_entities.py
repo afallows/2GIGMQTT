@@ -620,7 +620,7 @@ async def test_two_pings_at_once(hass, bridge) -> None:
 async def test_ping_without_a_report(hass, bridge, monkeypatch) -> None:
     await bridge.status([5])
     await bridge.device(5, "switch", on=False)
-    monkeypatch.setattr(coordinator_module, "ZWAVE_COMMAND_TIMEOUT", 0.05)
+    monkeypatch.setattr(coordinator_module, "ZWAVE_PING_TIMEOUT", 0.05)
     task, _ = await start_ping(bridge)
     # Neither an old retained result nor someone else's ends this ping.
     ping_status(bridge, "old", "answered", retain=True)

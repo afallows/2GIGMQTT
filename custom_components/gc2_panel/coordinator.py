@@ -17,7 +17,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
-from .const import DOMAIN, ZWAVE_COMMAND_TIMEOUT
+from .const import DOMAIN, ZWAVE_COMMAND_TIMEOUT, ZWAVE_PING_TIMEOUT
 from .models import (
     ZWAVE_PING_RESULTS,
     Gc2Snapshot,
@@ -195,6 +195,7 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
                 self._zwave_requests,
                 "zwave/set",
                 {"node": node, "channel": channel, "property": prop, "value": value},
+                ZWAVE_COMMAND_TIMEOUT,
             )
         except TimeoutError as err:
             raise zwave_error("zwave_no_report", name) from err
@@ -207,7 +208,7 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
         """Ping one Z-Wave device; raise an error unless it may have worked."""
         try:
             status = await self._async_zwave_request(
-                self._zwave_pings, "zwave/ping", {"node": node}
+                self._zwave_pings, "zwave/ping", {"node": node}, ZWAVE_PING_TIMEOUT
             )
         except TimeoutError as err:
             raise zwave_error("zwave_ping_no_report", name) from err
@@ -223,6 +224,7 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
         requests: dict[str, asyncio.Future[dict[str, Any]]],
         suffix: str,
         message: dict[str, Any],
+        timeout: float,
     ) -> dict[str, Any]:
         """Publish a message and return the final status with its request id."""
         request_id = uuid.uuid4().hex
@@ -235,7 +237,7 @@ class Gc2Coordinator(DataUpdateCoordinator[Gc2Snapshot]):
                     message | {"request_id": request_id}, separators=(",", ":")
                 ),
             )
-            async with asyncio.timeout(ZWAVE_COMMAND_TIMEOUT):
+            async with asyncio.timeout(timeout):
                 return await request
         finally:
             requests.pop(request_id, None)

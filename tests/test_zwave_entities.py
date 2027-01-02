@@ -421,6 +421,30 @@ async def test_battery_and_contact(hass, bridge) -> None:
     assert zwave_entities(hass) == {"014_sensor_0_battery", "015_sensor_0_battery"}
 
 
+async def test_contact_with_an_unknown_zone(hass, bridge) -> None:
+    await bridge.status([14])
+    await bridge.device(14, "sensor", {"zone": None, "security": "unknown"}, open=True)
+    assert zwave_entities(hass) == set()
+    await bridge.config(14, "sensor", zone=0)
+    assert bridge.state("binary_sensor.device_14") == "on"
+
+    # Once there, it stays and works, also over a restart.
+    await bridge.config(14, "sensor", zone=None)
+    await bridge.values(14, open=False)
+    assert bridge.state("binary_sensor.device_14") == "off"
+    assert await hass.config_entries.async_reload(bridge.entry.entry_id)
+    await hass.async_block_till_done()
+    await bridge.send("availability", "online")
+    await bridge.device(14, "sensor", {"zone": None}, open=True)
+    await bridge.status([14])
+    assert bridge.state("binary_sensor.device_14") == "on"
+
+    await bridge.config(14, "sensor", zone=20)
+    assert zwave_entities(hass) == set()
+    await bridge.config(14, "sensor", zone=None)
+    assert zwave_entities(hass) == set()
+
+
 CAPABILITIES = {
     "mode": ["off", "heat", "cool", "auto", "aux"],
     "fan": ["auto", "on", "circ"],

@@ -137,6 +137,20 @@ def test_sensor_linked_to_a_zone_keeps_only_its_battery() -> None:
     assert not linked.is_entity_gone(battery)
 
 
+def test_contact_waits_while_its_zone_is_unknown() -> None:
+    contact = Key(14, "sensor")
+    for zone in ({"zone": None}, {}):
+        zwave = build(
+            ("zwave/status", status([14])),
+            ("zwave/014/config", json.dumps({"kind": "sensor", **zone})),
+            ("zwave/014/state", values(open=True, bat=70)),
+        ).zwave
+        assert zwave.entity_keys() == {Key(14, "sensor", 0, True)}
+        assert zwave.undecided_keys() == {contact}
+        assert zwave.has_entity(contact)
+        assert not zwave.is_entity_gone(contact)
+
+
 def test_unknown_kind_is_treated_as_other() -> None:
     zwave = build(
         ("zwave/status", status([7])), ("zwave/007/config", config(7, "siren"))

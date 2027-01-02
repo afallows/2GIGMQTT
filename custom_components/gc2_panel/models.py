@@ -339,7 +339,7 @@ class ZwaveSnapshot:
         kind = self.kind(node)
         if kind is None or kind == "other":
             return set()
-        if kind == "sensor" and self.configs[node].get("zone", 0) not in (0, None):
+        if kind == "sensor" and self.configs[node].get("zone") not in (0, None):
             # The alarm zone already has an entity for this contact.
             return set()
         channels = self.channels(node)
@@ -356,6 +356,19 @@ class ZwaveSnapshot:
             return False
         return key.battery or key in self._main_keys(key.node)
 
+    def undecided_keys(self) -> set[ZwaveEntityKey]:
+        """Return contacts of which the panel does not know the zone yet.
+
+        They are neither created nor removed; one that exists stays in use.
+        """
+        return {
+            ZwaveEntityKey(node, "sensor")
+            for node, config in self.configs.items()
+            if self.has_node(node)
+            and self.kind(node) == "sensor"
+            and config.get("zone") is None
+        }
+
     def entity_keys(self) -> set[ZwaveEntityKey]:
         """Return every entity the devices need right now."""
         keys: set[ZwaveEntityKey] = set()
@@ -365,7 +378,7 @@ class ZwaveSnapshot:
             keys |= self._main_keys(node)
             if "bat" in self.states.get((node, 0), {}):
                 keys.add(ZwaveEntityKey(node, self.kind(node) or "other", 0, True))
-        return keys
+        return keys - self.undecided_keys()
 
     def is_device_gone(self, node: int, kind: str) -> bool:
         """Whether a complete list shows that this device no longer exists.

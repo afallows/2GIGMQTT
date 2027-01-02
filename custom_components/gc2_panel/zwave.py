@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -42,8 +43,19 @@ def async_add_zwave_entities(
     @callback
     def add_new() -> None:
         new: list[Entity] = []
+        zwave = coordinator.data.zwave
+        # After a restart, bring back a contact that was created earlier even
+        # if the panel does not know its zone yet.
+        registry = er.async_get(coordinator.hass)
+        existing = {
+            key
+            for key in zwave.undecided_keys()
+            if registry.async_get_entity_id(
+                Platform.BINARY_SENSOR, DOMAIN, key.unique_id(coordinator.device_id)
+            )
+        }
         for key in sorted(
-            coordinator.data.zwave.entity_keys(),
+            zwave.entity_keys() | existing,
             key=lambda item: (item.node, item.channel),
         ):
             factory = factories.get("battery" if key.battery else key.kind)

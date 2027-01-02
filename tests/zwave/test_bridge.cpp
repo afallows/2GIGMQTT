@@ -365,8 +365,6 @@ static void testGluedUnlock() {
     }
 }
 
-// After a restart the old retained states look current as soon as the bridge is
-// online, unless the status says otherwise first.
 // The answer to the regular lock check lands inside a record and loses its
 // line end, so the record's next digits stick to the lock state.
 static void testSplitLockAnswer() {
@@ -393,6 +391,8 @@ static void testSplitLockAnswer() {
     }
 }
 
+// After a restart the old retained states look current as soon as the bridge is
+// online, unless the status says otherwise first.
 static void testRestartStatus() {
     std::map<string, string> retained;
     std::map<string, string> flash;
@@ -421,7 +421,8 @@ static void testRestartStatus() {
                 CHECK(has(entry.payload, known ? "[5,6,9,14,20,30]" : "[]"));
                 status = index;
             } else if (has(entry.topic, "/zwave/")) {
-                CHECK(entry.topic == "base/test/zwave/set");
+                CHECK(entry.topic == "base/test/zwave/set" ||
+                      entry.topic == "base/test/zwave/ping");
             }
             if (entry.payload == "online") online = index;
         }
@@ -684,6 +685,68 @@ static void testBrokerAway() {
           has(rig.topic("zwave/command_status"), "\"done\""));
 }
 
+static void testPing() {
+    Rig rig;
+    hostBroker.retained["base/test/zwave/ping"] = "{\"node\":5}";
+    rig.start();
+    CHECK(rig.topic("zwave/ping").empty() && rig.count("zwb_poll") == 0);
+    const auto pingAll = [&rig] {
+        for (const int node : {5, 6, 7, 9, 14, 20, 30}) {
+            rig.message("zwave/ping",
+                        "{\"node\":" + std::to_string(node) + "}");
+        }
+    };
+    size_t before = rig.sent.size();
+    rig.message("zwave/ping", "{\"node\":5}");
+    rig.run(60000);
+    CHECK(rig.count("zwb_poll 5", before) == 1 &&
+          rig.count("zwb_get 5", before) == 1);
+    const uint32_t gap =
+        rig.sentAt("zwb_get 5", before) - rig.sentAt("zwb_poll 5", before);
+    CHECK(gap >= 5000 && gap < 20000);
+
+    // A flood for a quarter of an hour: the polls and the list keep their
+    // turns, and alarm and lock commands don't wait.
+    before = rig.sent.size();
+    for (int second = 0; second < 900; ++second) {
+        pingAll();
+        if (second % 100 == 50) {
+            const size_t next = rig.sent.size();
+            const uint32_t asked = hostMillis;
+            rig.message("panel/set", "DISARM");
+            rig.message("zwave/set",
+                        "{\"node\":9,\"property\":\"lock\",\"value\":"
+                        "\"locked\"}");
+            rig.run(3000);
+            CHECK(rig.at(next).line == "disarm 0" &&
+                  rig.at(next).at - asked < 1400);
+            CHECK(has(rig.at(next + 1).line, " 9 0 lock locked "));
+        }
+        rig.run(1000);
+    }
+    CHECK(rig.longestGap("zones", before) < 60000);
+    CHECK(rig.longestGap("trouble_memory", before) < 60000);
+    CHECK(rig.longestGap("panel_status", before) < 90000);
+    CHECK(rig.count("zwb_list 1", before) >= 1);
+    for (const int node : {5, 6, 9, 14, 20, 30}) {
+        CHECK(rig.count("zwb_poll " + std::to_string(node), before) > 3);
+    }
+    CHECK(rig.count("zwb_poll 7") == 0);
+    CHECK(rig.bridge.zwave().available());
+
+    // In the middle of several alarm commands.
+    rig.run(120000);
+    before = rig.sent.size();
+    rig.message("panel/set", "ARM_AWAY");
+    rig.message("panel/bypass/set", "{\"zone\":2,\"bypassed\":true}");
+    pingAll();
+    rig.message("panel/set", "DISARM");
+    rig.run(9000);
+    CHECK(rig.at(before).line == "arm_flags 0 A00" &&
+          rig.at(before + 1).line == "bypass 2" &&
+          rig.at(before + 2).line == "disarm 0");
+}
+
 // The clock reads as negative from 2^31 ms on (24.8 days) and starts again at
 // 2^32. A timer that is not refreshed for that long must not stop anything.
 static void testLongUptime() {
@@ -827,7 +890,7 @@ int main() {
         {"alarm in list", testAlarmInList},
         {"polls under load", testPollsUnderLoad}, {"re-lock", testRelock},
         {"telnet", testTelnet}, {"passthrough", testPassthrough},
-        {"broker away", testBrokerAway},
+        {"broker away", testBrokerAway}, {"ping", testPing},
         {"long uptime", testLongUptime},
         {"quiet weeks", testQuietWeeks},
     };

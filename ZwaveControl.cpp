@@ -350,6 +350,21 @@ bool ZwaveControl::parse(const char* json, size_t length, Command& command,
     return convertValue(values[kValue], command.property, command.value);
 }
 
+uint8_t ZwaveControl::readPing(const char* json, size_t length) {
+    if (length > kMaxJsonLength) return 0;
+    Scanner scanner(json, length);
+    Value name{};
+    Value node{};
+    if (!scanner.take('{') || !scanner.readText(name) || !name.usable ||
+        strcmp(name.text, "node") != 0 || !scanner.take(':') ||
+        !scanner.readValue(node) || !scanner.take('}') || !scanner.atEnd() ||
+        !isWhole(node) || !node.usable || node.tenths < 10 ||
+        node.tenths > kZwaveMaxNode * 10) {
+        return 0;
+    }
+    return static_cast<uint8_t>(node.tenths / 10);
+}
+
 uint8_t ZwaveControl::add(const Command& command) {
     for (uint8_t index = 0; index < kMaxCommands; ++index) {
         if (storage_->commands[index].stage != Stage::Free) continue;
@@ -576,16 +591,23 @@ uint8_t ZwaveControl::findId(uint16_t id) const {
     return kNone;
 }
 
-void ZwaveControl::applyReply(const ZwaveRecord& record, uint32_t nowMs) {
-    if (storage_ == nullptr) return;
+uint8_t ZwaveControl::applyReply(const ZwaveRecord& record, uint32_t nowMs) {
+    if (storage_ == nullptr) return 0;
+    const uint8_t index =
+        record.reply.id == 0 ? kNone : findId(record.reply.id);
     if (record.type == ZwaveRecordType::Ack) {
+        uint8_t refused = 0;
+        if (index != kNone && record.reply.reply == ZwaveReply::No &&
+            record.reply.reason == ZwaveReason::Property &&
+            storage_->commands[index].property == ZwaveProperty::Lock &&
+            !storage_->commands[index].accepted) {
+            refused = storage_->commands[index].node;
+        }
         applyAck(record.reply, nowMs);
-        return;
+        return refused;
     }
-    if (record.type != ZwaveRecordType::Result || record.reply.id == 0) return;
     // Also right without an ack: that one may have been lost.
-    const uint8_t index = findId(record.reply.id);
-    if (index == kNone) return;
+    if (record.type != ZwaveRecordType::Result || index == kNone) return 0;
     switch (record.reply.reply) {
         case ZwaveReply::Ok:
             finish(index, ZwaveStatus::Done);
@@ -597,6 +619,7 @@ void ZwaveControl::applyReply(const ZwaveRecord& record, uint32_t nowMs) {
             finish(index, ZwaveStatus::Failed, ZwaveFailure::Device);
             break;
     }
+    return 0;
 }
 
 void ZwaveControl::applyAck(const ZwaveReplyRecord& reply, uint32_t nowMs) {
@@ -682,19 +705,25 @@ void ZwaveControl::cancelWaiting() {
 
 // Never sent again: the device may have acted. Its state tells.
 void ZwaveControl::noAnswer(uint8_t index) {
-    const uint8_t node = storage_->commands[index].node;
-    pollNodes_[node / 8] |= static_cast<uint8_t>(1U << (node % 8));
+    askState(storage_->commands[index].node);
     finish(index, ZwaveStatus::NoAnswer);
 }
 
+void ZwaveControl::askState(uint8_t node) {
+    pollNodes_[node / 8] |= static_cast<uint8_t>(1U << (node % 8));
+}
+
 uint8_t ZwaveControl::pollNode() const {
-    for (uint8_t node = 1; node <= kZwaveMaxNode; ++node) {
+    uint8_t node = lastPolled_;
+    for (uint8_t step = 0; step < kZwaveMaxNode; ++step) {
+        node = node % kZwaveMaxNode + 1;
         if ((pollNodes_[node / 8] >> (node % 8) & 1) != 0) return node;
     }
     return 0;
 }
 
 void ZwaveControl::popPoll(uint8_t node) {
+    lastPolled_ = node;
     pollNodes_[node / 8] &= static_cast<uint8_t>(~(1U << (node % 8)));
 }
 

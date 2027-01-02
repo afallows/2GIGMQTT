@@ -60,7 +60,8 @@ class ZwaveControl {
     // its own expiry time. Call sent() directly after sending it.
     const char* nextLine(const ZwaveDevices& devices, uint32_t nowMs);
     void sent(uint32_t nowMs);
-    void applyReply(const ZwaveRecord& record, uint32_t nowMs);
+    // Returns the node of a lock that the panel can't control after all, or 0.
+    uint8_t applyReply(const ZwaveRecord& record, uint32_t nowMs);
     bool awaitingAck() const { return active_ != kNone; }
 
     // Nothing more will be heard about the commands that were sent.
@@ -73,7 +74,12 @@ class ZwaveControl {
     // Of the command that waits for its ack, or null.
     const char* activeRequestId() const;
 
-    // Devices to ask for their state, because a command got no answer.
+    // The node of a zwave/ping message, or 0 when it can't be read.
+    static uint8_t readPing(const char* json, size_t length);
+
+    // Devices to ask for their state, because a command got no answer or
+    // someone pinged them. They take turns.
+    void askState(uint8_t node);
     uint8_t pollNode() const;
     void popPoll(uint8_t node);
 
@@ -109,6 +115,7 @@ class ZwaveControl {
     uint16_t nextId_ = 1;
     uint32_t dropped_ = 0;
     uint8_t pollNodes_[kZwaveMaxNode / 8 + 1]{};
+    uint8_t lastPolled_ = 0;
 
     // The command whose ack is awaited. Only one at a time, because an ack
     // for a damaged line carries no id.

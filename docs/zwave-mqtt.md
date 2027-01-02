@@ -83,16 +83,34 @@ Not retained. One command per message, for all devices:
 
 ## `zwave/ping`
 
-Not retained. Asks one device for its current state, for example to bring a device back that the panel has marked as failed:
+Not retained. Checks whether one device answers, for example to bring a device back that the panel has marked as failed:
 
 ```json
-{"node":20}
+{"node":20,"request_id":"p1"}
 ```
 
-- It is read as strictly as `zwave/set`, and ignored for an unknown node, while `available` or `control` is `false`, and for 5 seconds after the last ping of the same node was sent to the panel.
-- There is no answer of its own, and nothing in `command_status`. A device that answers shows up in its `state` and `availability`. No answer changes nothing.
+- `request_id` is optional, as in `zwave/set`, and the message is read just as strictly.
 - It works while the device is `offline`. Only send it when a person asks for it, never on a timer: it uses up lock batteries.
-- The panel sends nothing to a sleeping battery device.
+- One ping per device at a time. Another one is refused with `busy` while it runs, and for 5 seconds after it was sent.
+- A ping never changes `availability` by itself: a device that answers comes back `online` when the panel says so.
+
+## `zwave/ping_status`
+
+```json
+{"request_id":"p1","node":20,"status":"answered","reason":""}
+```
+
+| `status` | Meaning |
+|---|---|
+| `sent` | On its way to the panel |
+| `answered` | The device received the ping. This doesn't prove that it would obey a command |
+| `no_answer` | The device didn't answer |
+| `failed` | The ping was not sent to the device; see `reason`, with the same words as in `command_status` |
+| `unknown` | This panel build can't tell, and nothing came from the device within 5 seconds |
+
+Every `zwave/ping` message that isn't empty ends with exactly one `answered`, `no_answer`, `failed` or `unknown`. A message that can't be read has `node` `0` and the reason `invalid`. Only a restart of the bridge, or a flood of messages, can lose it.
+
+Panel builds from 20011 ping the device themselves. With older builds the bridge asks the device for its state instead: a new report from the device means `answered`, and silence means `unknown`, because a device that answers without a change looks the same.
 
 ## `zwave/command_status`
 

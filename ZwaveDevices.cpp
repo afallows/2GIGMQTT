@@ -162,10 +162,11 @@ void ZwaveDevices::requestList() {
     helloMissed_ = false;
 }
 
-void ZwaveDevices::repeatList() {
-    if (automaticLists_ >= kMaxAutomaticLists) return;
+bool ZwaveDevices::repeatList() {
+    if (automaticLists_ >= kMaxAutomaticLists) return false;
     ++automaticLists_;
     listWanted_ = true;
+    return true;
 }
 
 bool ZwaveDevices::uptime(uint32_t nowMs, uint32_t& seconds) const {
@@ -274,6 +275,7 @@ void ZwaveDevices::restart() {
     listKnown_ = false;
     listRead_ = false;
     automaticLists_ = 0;
+    completeLists_ = 0;
     clearMissed();
 }
 
@@ -489,7 +491,9 @@ bool ZwaveDevices::findGaps(uint16_t expected, bool request) {
         if (!device.used || (!device.inRequest && device.received == 0)) {
             continue;
         }
-        if (device.inRequest && device.received == device.info.recordCount) {
+        if (device.inRequest &&
+            (device.received == device.info.recordCount ||
+             device.info.recordCount == kZwaveCountUnknown)) {
             continue;
         }
         if (request) device.needsGet = true;
@@ -527,16 +531,21 @@ void ZwaveDevices::finishPage(const ZwaveEndRecord& end) {
 
 void ZwaveDevices::finishList() {
     if (listExact_) {
+        if (completeLists_ < UINT8_MAX) ++completeLists_;
         removeUnheard();
     } else {
         ++incompleteLists_;
+        completeLists_ = 0;
         clearMissed();
     }
     if (listRead_) {
         ++lists_;
         checkListKnown();
-    } else {
-        repeatList();
+    } else if (!repeatList()) {
+        // Some record never gets through. All pages did arrive, so the other
+        // devices can be used; nothing is removed on the word of this list.
+        ++lists_;
+        listKnown_ = true;
     }
 }
 
@@ -544,19 +553,20 @@ void ZwaveDevices::abandonList() {
     page_ = 0;
     pageRetried_ = false;
     listRead_ = false;
+    completeLists_ = 0;
     ++incompleteLists_;
     clearMissed();
     repeatList();
 }
 
-// A failed get is not repeated; the next list shows what is still missing.
+// A failed get is not repeated; the next list shows what is still missing. One
+// device that always fails must not keep the others waiting.
 void ZwaveDevices::finishGet(bool complete) {
-    if (complete) {
-        checkListKnown();
-    } else if (!listKnown_) {
+    if (!complete && !listKnown_ && repeatList()) {
         listRead_ = false;
-        repeatList();
+        return;
     }
+    checkListKnown();
 }
 
 void ZwaveDevices::checkListKnown() {

@@ -45,6 +45,7 @@ struct Rig {
         string line;
     };
     std::vector<Sent> sent;
+    std::map<string, std::set<string>> ids;  // Used for a request.
     std::map<string, string> retained;
     struct Published {
         string topic;
@@ -112,6 +113,10 @@ struct Rig {
             if (line != nullptr) {
                 sent.push_back({now, line});
                 service.sent(now);
+                if (has(line, "zwb_set") && !has(line, "zwb_set 0 ")) {
+                    ids[service.control().activeRequestId()].insert(
+                        simSplit(sent.back().line)[1]);
+                }
                 lastCommand = now;
                 panel.receive(sent.back().line, now);
             }
@@ -186,6 +191,11 @@ struct Rig {
         for (size_t index = from; index < sent.size(); ++index) {
             if (sent[index].line == line) ++total;
         }
+        return total;
+    }
+    int ran(const string& id) {
+        int total = 0;
+        for (const string& used : ids[id]) total += panel.ran[used];
         return total;
     }
     string& topic(const string& name) { return retained[name]; }
@@ -588,7 +598,7 @@ static void testRefusals() {
         rig.panel.refusal = reason.panel;
         const size_t before = rig.sent.size();
         rig.command(reason.panel, 5, 0, "on", "true");
-        rig.run(2000);
+        rig.run(8000);  // The hello that follows "late" included.
         CHECK(rig.story(reason.panel) ==
               string("sent failed:") + reason.mqtt);
         CHECK(rig.count("zwb_set", before) == 1);
@@ -613,6 +623,23 @@ static void testDamaged() {
     rig.run(5000);
     CHECK(rig.story("twice") == "sent failed:damaged");
     CHECK(rig.count("zwb_set", before) == 2 && rig.panel.operated == 1);
+
+    // Two answers to one line don't make two damaged lines.
+    rig.panel.answerDamageTwice = true;
+    rig.panel.loseAcks = rig.panel.loseResults = 1;
+    rig.command("ran", 9, 0, "lock", "\"unlocked\"");
+    rig.run(1000);
+    rig.panel.damageCommands = 1;
+    rig.run(8000);
+    CHECK(rig.story("ran") == "sent" && rig.ran("ran") == 1);
+    rig.run(35000);
+    CHECK(rig.story("ran") == "sent no_answer");
+    // More answers than lines: there is no telling what they were about.
+    rig.panel.damageCommands = 2;
+    rig.command("unclear", 5, 0, "on", "true");
+    rig.run(45000);
+    CHECK(rig.story("unclear") == "sent no_answer");
+    rig.panel.answerDamageTwice = false;
 
     // The first one ran but its ack was lost; the repeat was damaged. That is
     // no failure, because the device did act.
@@ -882,6 +909,15 @@ static void testMemory() {
     second.run(2000);
     CHECK(!second.topic("zwave/020/config").empty());
     second.start();
+    // One list without the device is not enough. It keeps its place, but its
+    // old values don't pass for current ones.
+    CHECK(second.topic("zwave/020/config") == first.topic("zwave/020/config"));
+    CHECK(second.topic("zwave/020/availability") == "offline");
+    CHECK(has(second.topic("zwave/status"), "\"nodes\":[5,6,9,14,20,30]"));
+    CHECK(second.service.devices().listCount() == 1);
+    second.run(75000);
+    CHECK(second.service.devices().listCount() == 2);
+    CHECK(has(second.topic("zwave/status"), "\"nodes\":[5,6,9,14,30]"));
     for (const char* topic : {"zwave/020/config", "zwave/020/state",
                               "zwave/020/availability", "zwave/020/1/state",
                               "zwave/020/2/state"}) {
@@ -891,6 +927,25 @@ static void testMemory() {
     CHECK(has(second.topic("zwave/005/state"), "\"lock\""));
     CHECK(second.publisher.takeMemoryChange());
     CHECK(second.publisher.saveMemory(memory) == 15);
+
+    // Missing from the first list only.
+    Rig third;
+    third.retained = first.retained;
+    CHECK(first.publisher.saveMemory(memory) == length);
+    third.publisher.restoreMemory(memory, length);
+    const SimDevice box = third.panel.devices[20];
+    third.panel.devices.erase(20);
+    third.run(2000);
+    third.start();
+    CHECK(third.topic("zwave/020/availability") == "offline");
+    third.panel.devices[20] = box;
+    third.run(75000);
+    CHECK(third.topic("zwave/020/availability") == "online");
+    for (const Rig::Published& entry : third.log) {
+        CHECK(entry.topic != "zwave/020/config" || !entry.payload.empty());
+        CHECK(!has(entry.payload, "\"available\":true") ||
+              has(entry.payload, "\"nodes\":[5,6,9,14,20,30]"));
+    }
 
     // Rubbish in flash does no harm.
     ZwavePublisher publisher;
@@ -910,6 +965,21 @@ static void testReconnect() {
     for (const auto& entry : before) {
         if (!entry.second.empty()) CHECK(after[entry.first] == entry.second);
     }
+
+    // What changed meanwhile comes once, as it is now.
+    rig.mqtt = false;
+    for (const char* value : {"unlocked", "locked", "unlocked", "locked"}) {
+        rig.panel.change(9, 0, "lock", value, rig.now);
+        rig.run(1000);
+    }
+    size_t from = rig.log.size();
+    rig.publisher.reset();
+    rig.mqtt = true;
+    rig.run(5000);
+    for (; from < rig.log.size(); ++from) {
+        CHECK(!has(rig.log[from].payload, "\"unlocked\""));
+    }
+    CHECK(has(rig.topic("zwave/009/state"), "\"locked\""));
 
     // On, off and on again between two messages stay three messages.
     const size_t published = rig.log.size();
@@ -938,6 +1008,122 @@ static void testDamagedRecords() {
     CHECK(has(rig.topic("zwave/status"), "\"damaged_records\":1"));
 }
 
+// One device with odd values must not keep the others from being used.
+static void testOddDevice() {
+    const SimDevice odd[] = {
+        {"dimmer", 1, "Odd", {{0, "level", "100", "rep"}}},
+        {"dimmer", 1, "Odd", {{0, "level", "", "rep"}}},
+        {"switch", 1, "Odd", {{300, "on", "1", "rep"}}},
+        {"thermostat", 1, "Odd", {{0, "mode", "off", "rep"}},
+         {"p=mode vals=off,,heat", "p=heat min=45.0 max=85.0 step=0.0"}},
+        {"sensor", 1, "Odd", {{0, "open", "1", "rep"}}, {}, 1, 255},
+        {"sensor", 0, "Odd%", {{0, "open", "1", "rep"}}, {}, 7},
+        // These never arrive: too long, and with a space.
+        {"sensor", 1, string(150, 'x'), {{0, "open", "1", "rep"}}},
+        {"sensor", 1, "Odd", {{0, "open", "1", "rep"}, {0, "bat", "5 0", "rep"}}},
+    };
+    for (size_t index = 0; index < sizeof(odd) / sizeof(odd[0]); ++index) {
+        Rig rig;
+        rig.panel.devices[7] = odd[index];
+        rig.link(ZwaveLink::Locked);
+        rig.link(ZwaveLink::Open);
+        CHECK(rig.runUntil([&rig] { return rig.available(); }, 240000));
+        rig.run(10000);
+        CHECK(has(rig.topic("zwave/status"), "\"available\":true"));
+        CHECK(has(rig.topic("zwave/status"), "5,6,"));
+        if (index < 6) {
+            CHECK(rig.service.devices().incompleteListCount() == 0);
+            CHECK(has(rig.topic("zwave/status"), "[5,6,7,9,14,20,30]"));
+        }
+        CHECK(rig.service.damagedCount() > 0);
+        rig.command("other", 9, 0, "lock", "\"unlocked\"");
+        rig.run(4000);
+        CHECK(rig.story("other") == "sent accepted done");
+    }
+    Rig rig;
+    rig.panel.devices[6].values[0].value = "100";
+    rig.start();
+    CHECK(has(rig.topic("zwave/006/state"), "\"level\":{\"value\":null"));
+}
+
+// The bridge stood still while the uptime was on its way.
+static void testClock() {
+    Rig rig;
+    rig.panel.lateMs = 15000;
+    rig.start();
+    rig.panel.lateMs = 0;
+    size_t before = rig.sent.size();
+    rig.command("a", 5, 0, "on", "true");
+    rig.command("b", 5, 0, "on", "true");
+    rig.run(10000);
+    CHECK(rig.story("a") == "sent failed:late");
+    CHECK(rig.story("b") == "sent accepted done");
+    CHECK(rig.count("zwb_hello", before) == 1);
+
+    // A clock that stays wrong is asked for once a minute, and the regular
+    // list still comes.
+    rig.panel.lateMs = 15000;
+    rig.panel.hello(rig.now);
+    before = rig.sent.size();
+    for (int index = 0; index < 130; ++index) {
+        rig.command("x", 5, 0, "on", "true");
+        rig.run(10000);
+    }
+    CHECK(rig.count("zwb_hello", before) >= 15 &&
+          rig.count("zwb_hello", before) <= 22);
+    CHECK(rig.lines("zwb_list 1", before) >= 2);
+
+    // The panel restarts without a word, after it ran the command. Its answer
+    // to the repeat does not mean that nothing was done.
+    Rig silent;
+    silent.start();
+    silent.panel.loseAcks = silent.panel.loseResults = 1;
+    silent.command("ran", 9, 0, "lock", "\"unlocked\"");
+    silent.run(1000);
+    silent.panel.restart(silent.now);
+    silent.run(20000);
+    CHECK(silent.ran("ran") == 1);
+    CHECK(has(silent.story("ran"), "no_answer"));
+}
+
+static void testLockFirst() {
+    Rig rig;
+    rig.panel.devices[10] = {"lock", 1, "Back", {{0, "lock", "locked", "rep"}}};
+    rig.start();
+    size_t before = rig.sent.size();
+    for (int index = 0; index < 32; ++index) {
+        rig.command("l" + std::to_string(index), 5, 0, "on", "true");
+    }
+    rig.command("a", 9, 0, "lock", "\"unlocked\"");
+    rig.command("b", 10, 0, "lock", "\"unlocked\"");
+    rig.command("c", 9, 0, "lock", "\"locked\"");
+    rig.run(4500);
+    CHECK(rig.count("zwb_set", before) >= 4);
+    const char* const expected[] = {" 9 0 lock unlocked ", " 10 0 lock unlocked ",
+                                    " 9 0 lock locked ", " 5 0 on 1 "};
+    for (size_t index = 0; index < 4; ++index) {
+        CHECK(has(rig.sent[before + index].line, expected[index]));
+    }
+    // They took the place of the last lights.
+    CHECK(rig.story("l31") == "failed:busy" && rig.story("l29") == "failed:busy" &&
+          rig.story("l28") == "");
+    CHECK(rig.story("l0") == "sent accepted done");
+    rig.run(60000);
+    CHECK(rig.story("c") == "sent accepted done");
+}
+
+// Reads get their turn in a steady stream of commands.
+static void testReadsUnderLoad() {
+    Rig rig;
+    rig.start();
+    const uint32_t lists = rig.service.devices().listCount();
+    for (int index = 0; index < 2400; ++index) {
+        rig.command("s", 5, 0, "on", index % 2 == 0 ? "true" : "false");
+        rig.run(500);
+    }
+    CHECK(rig.service.devices().listCount() > lists);
+}
+
 static void testWrap() {
     // The ids pass their end, and the clock passes its own.
     Rig rig(59997, UINT32_MAX - 30000);
@@ -952,17 +1138,57 @@ static void testWrap() {
     }
     CHECK(rig.count("zwb_set 59998 ") == 1 && rig.count("zwb_set 59999 ") == 1 &&
           rig.count("zwb_set 1 ") == 1 && rig.count("zwb_set 2 ") == 1);
+
+    // Both halves of the clock, and breaks longer than half its range: no
+    // deadline from before may look like one that is still to come.
+    for (const uint32_t start : {INT32_MAX - 30000u, UINT32_MAX - 30000u}) {
+        Rig across(100, start);
+        across.start();
+        across.run(1300000);
+        CHECK(across.service.devices().listCount() == 3);
+        across.command("a", 9, 0, "lock", "\"unlocked\"");
+        across.run(3000);
+        CHECK(across.story("a") == "sent accepted done");
+    }
+    for (const uint32_t days : {20u, 26u, 48u}) {
+        for (const bool stock : {false, true}) {
+            Rig idle;
+            idle.panel.stock = stock;
+            if (stock) {
+                idle.link(ZwaveLink::Open);
+                idle.run(120000);
+                CHECK(idle.service.support() == ZwaveSupport::No);
+            } else {
+                idle.start();
+            }
+            idle.link(ZwaveLink::Off);
+            idle.run(1000);
+            const uint32_t gap = days * 86400000u;
+            idle.now += gap;
+            idle.nextPublish = idle.now;
+            idle.panel.stock = false;
+            idle.run(1000);
+            idle.start();
+            idle.command("a", 9, 0, "lock", "\"unlocked\"");
+            idle.run(3000);
+            CHECK(idle.story("a") == "sent accepted done");
+            const uint32_t lists = idle.service.devices().listCount();
+            idle.run(620000);
+            CHECK(idle.service.devices().listCount() == lists + 1);
+        }
+    }
 }
 
 // Random faults for a long time. Whatever happens, every command ends once.
 static void testChaos() {
+    int commandsRun = 0;
     for (unsigned seed = 1; seed <= 12; ++seed) {
         srand(seed);
         Rig rig(seed * 977);
         rig.start();
         int commands = 0;
         for (int turn = 0; turn < 400; ++turn) {
-            switch (rand() % 15) {
+            switch (rand() % 17) {
                 case 0: rig.panel.loseAcks = rand() % 3; break;
                 case 1: rig.panel.loseResults = rand() % 3; break;
                 case 2: rig.panel.damageCommands = rand() % 3; break;
@@ -972,7 +1198,8 @@ static void testChaos() {
                 case 6:
                     if (rand() % 4 == 0) {
                         rig.panel.restart(rig.now);
-                        rig.panel.hello(rig.now + 50);
+                        // Or without a word.
+                        if (rand() % 2 == 0) rig.panel.hello(rig.now + 50);
                     }
                     break;
                 case 7:
@@ -998,10 +1225,17 @@ static void testChaos() {
                         {{0, "bat", "50", "rep"}}};
                     rig.panel.announce(14, rig.now);
                     break;
+                case 10:
+                    rig.panel.answerDamageTwice = rand() % 2 == 0;
+                    break;
+                case 11: case 12:
+                    rig.command("c" + std::to_string(commands++), 5, 0, "on",
+                                rand() % 2 == 0 ? "true" : "false");
+                    break;
                 default:
-                    rig.command("c" + std::to_string(commands++),
-                                rand() % 2 == 0 ? 5 : 9, 0,
-                                "on", rand() % 2 == 0 ? "true" : "false");
+                    rig.command("c" + std::to_string(commands++), 9, 0, "lock",
+                                rand() % 2 == 0 ? "\"locked\""
+                                                : "\"unlocked\"");
                     break;
             }
             rig.run(static_cast<uint32_t>(rand() % 3000));
@@ -1020,6 +1254,11 @@ static void testChaos() {
             }
             CHECK(ends == 1);
             CHECK(!has(story, "sent failed:un"));
+            const int ran = rig.ran("c" + std::to_string(index));
+            CHECK(ran <= 1);
+            CHECK(ran == 1 || !has(story, "done"));
+            CHECK(ran == 0 || (!has(story, "failed") && !has(story, "expired")));
+            commandsRun += ran;
         }
         CHECK(rig.available());
         for (const auto& device : rig.panel.devices) {
@@ -1035,9 +1274,11 @@ static void testChaos() {
                   rig.panel.devices[5].values[0].value == "1" ? "true"
                                                               : "false"));
     }
+    CHECK(commandsRun > 500);
 }
 
 int main() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     payloads = fopen("payloads.txt", "w");
     const struct {
         const char* name;
@@ -1054,7 +1295,10 @@ int main() {
         {"expiry", testExpiry}, {"listen-only", testListenOnly},
         {"removal", testRemoval}, {"relay pause", testRelayPause},
         {"memory", testMemory}, {"reconnect", testReconnect},
-        {"damaged records", testDamagedRecords}, {"wrap", testWrap},
+        {"damaged records", testDamagedRecords},
+        {"odd device", testOddDevice}, {"clock", testClock},
+        {"lock first", testLockFirst},
+        {"reads under load", testReadsUnderLoad}, {"wrap", testWrap},
         {"chaos", testChaos},
     };
     for (const auto& test : tests) {

@@ -416,7 +416,7 @@ static void testNames() {
              ZR("t=dev n=5 k=lock ch=1 sec=s0 ok=1 zone=0 nr=1 name=a%2"),
              ZR("t=dev n=5 k=lock ch=1 sec=s0 ok=1 zone=0 nr=1 name=a%2G"),
              ZR("t=dev n=5 k=lock ch=1 sec=s0 ok=1 nr=1 name=a%2 zone=0")}) {
-        CHECK(parse(line) == ZwaveParse::Malformed);
+        CHECK(parse(line) == ZwaveParse::Partial);
     }
 }
 
@@ -469,14 +469,6 @@ static void testFields() {
              // Missing.
              ZR("n=5 c=0 p=on val=1 src=rep"),
              ZR("t=st c=0 p=on val=1 src=rep"),
-             ZR("t=st n=5 p=on val=1 src=rep"),
-             ZR("t=st n=5 c=0 val=1 src=rep"),
-             ZR("t=st n=5 c=0 p=on src=rep"),
-             ZR("t=st n=5 c=0 p=on val= src=rep"),
-             ZR("t=st n=5 c=0 p=on val=1"),
-             ZR("t=dev n=5 k=switch sec=s0 ok=1 zone=0 nr=1 name=A"),
-             ZR("t=dev n=5 k=switch ch=1 sec=s0 ok=1 zone=0 name=A"),
-             ZR("t=dev n=5 k=switch ch=1 sec=s0 ok=1 zone=0 nr=1"),
              ZR("t=hello v=1 build=1 boot=1 dev=0"),
              ZR("t=hello v=1 build=1 up=1 dev=0"),
              ZR("t=end of=list cnt=3 next=0 boot=1 up=2 push=1"),
@@ -484,8 +476,6 @@ static void testFields() {
              ZR("t=end cnt=3 next=0 boot=1 up=2 push=1 lq=0"),
              ZR("t=push on=1"),
              ZR("t=del n=5"),
-             ZR("t=cap n=8 c=0 p=mode"),
-             ZR("t=cap n=8 c=0 p=heat min=1.0 max=2.0"),
              ZR("t=ack r=ok"),
              ZR("t=ack id=5"),
              // Twice.
@@ -499,30 +489,13 @@ static void testFields() {
              ZR("t=st n=4294967301 c=0 p=on val=1 src=rep"),
              ZR("t=st n=-5 c=0 p=on val=1 src=rep"),
              ZR("t=st n=0x5 c=0 p=on val=1 src=rep"),
-             ZR("t=st n=5 c=128 p=on val=1 src=rep"),
-             ZR("t=st n=5 c=0 p=on val=2 src=rep"),
-             ZR("t=st n=5 c=0 p=on val=on src=rep"),
-             ZR("t=st n=5 c=0 p=level val=100 src=rep"),
-             ZR("t=st n=5 c=0 p=bat val=101 src=rep"),
-             ZR("t=st n=5 c=0 p=bat val=-1 src=rep"),
-             ZR("t=st n=5 c=0 p=temp val=1000 src=rep"),
-             ZR("t=st n=5 c=0 p=temp val=21.55 src=rep"),
-             ZR("t=st n=5 c=0 p=temp val=.5 src=rep"),
-             ZR("t=st n=5 c=0 p=temp val=-- src=rep"),
              ZR("t=st n=5 c=0 p=on val=1 src=rep q=0"),
              ZR("t=st n=5 c=0 p=on val=1 src=rep q=65536"),
-             ZR("t=dev n=5 k=switch ch=0 sec=s0 ok=1 zone=0 nr=1 name=A"),
-             ZR("t=dev n=5 k=switch ch=1 sec=s0 ok=2 zone=0 nr=1 name=A"),
-             ZR("t=dev n=5 k=switch ch=1 sec=s0 ok=1 zone=255 nr=1 name=A"),
              ZR("t=hello v=1 build=1 boot=4294967296 up=1 dev=0"),
              ZR("t=hello v=1 build=1 boot=1 up=1 set=2 dev=0"),
              ZR("t=end of=list cnt=65536 next=0 boot=1 up=2 push=1 lq=0"),
              ZR("t=end of=0 cnt=1 next=0 boot=1 up=2 push=1 lq=0"),
              ZR("t=end of=list cnt=1 next=233 boot=1 up=2 push=1 lq=0"),
-             ZR("t=cap n=8 c=0 p=heat min=9.0 max=2.0 step=1.0"),
-             ZR("t=cap n=8 c=0 p=heat min=1.0 max=2.0 step=0.0"),
-             ZR("t=cap n=8 c=0 p=mode vals=off,,cool"),
-             ZR("t=cap n=8 c=0 p=mode vals=off,"),
              ZR("t=ack id=65536 r=ok"),
              ZR("t=ack id=5 r=fail"),
              ZR("t=res id=5 r=no"),
@@ -537,6 +510,58 @@ static void testFields() {
         if (result != ZwaveParse::Malformed) printf("  %s\n", line.c_str());
         CHECK(result == ZwaveParse::Malformed);
     }
+
+    // These say which device they are about, so they count, and only what is
+    // wrong is unknown.
+    for (const std::string& line : {
+             ZR("t=st n=5 p=on val=1 src=rep"),
+             ZR("t=st n=5 c=0 val=1 src=rep"),
+             ZR("t=st n=5 c=0 p=on src=rep"),
+             ZR("t=st n=5 c=0 p=on val= src=rep"),
+             ZR("t=st n=5 c=0 p=on val=1"),
+             ZR("t=dev n=5 k=switch sec=s0 ok=1 zone=0 nr=1 name=A"),
+             ZR("t=dev n=5 k=switch ch=1 sec=s0 ok=1 zone=0 name=A"),
+             ZR("t=dev n=5 k=switch ch=1 sec=s0 ok=1 zone=0 nr=1"),
+             ZR("t=cap n=8 c=0 p=mode"),
+             ZR("t=cap n=8 c=0 p=heat min=1.0 max=2.0"),
+             ZR("t=st n=5 c=128 p=on val=1 src=rep"),
+             ZR("t=st n=5 c=0 p=on val=2 src=rep"),
+             ZR("t=st n=5 c=0 p=on val=on src=rep"),
+             ZR("t=st n=5 c=0 p=level val=100 src=rep"),
+             ZR("t=st n=5 c=0 p=bat val=101 src=rep"),
+             ZR("t=st n=5 c=0 p=bat val=-1 src=rep"),
+             ZR("t=st n=5 c=0 p=temp val=1000 src=rep"),
+             ZR("t=st n=5 c=0 p=temp val=21.55 src=rep"),
+             ZR("t=st n=5 c=0 p=temp val=.5 src=rep"),
+             ZR("t=st n=5 c=0 p=temp val=-- src=rep"),
+             ZR("t=dev n=5 k=switch ch=0 sec=s0 ok=1 zone=0 nr=1 name=A"),
+             ZR("t=dev n=5 k=switch ch=1 sec=s0 ok=2 zone=0 nr=1 name=A"),
+             ZR("t=dev n=5 k=switch ch=1 sec=s0 ok=1 zone=255 nr=1 name=A"),
+             ZR("t=cap n=8 c=0 p=heat min=9.0 max=2.0 step=1.0"),
+             ZR("t=cap n=8 c=0 p=heat min=1.0 max=2.0 step=0.0"),
+             ZR("t=cap n=8 c=0 p=mode vals=off,,cool"),
+             ZR("t=cap n=8 c=0 p=mode vals=off,")}) {
+        const ZwaveParse result = parse(line, r);
+        if (result != ZwaveParse::Partial) printf("  %s\n", line.c_str());
+        CHECK(result == ZwaveParse::Partial);
+        if (r.type == ZwaveRecordType::State) {
+            CHECK(r.state.node == 5 &&
+                  (r.state.value == kZwaveUnknown ||
+                   r.state.property == P::Unknown ||
+                   r.state.source == ZwaveSource::Old));
+        }
+    }
+    CHECK(parse(ZR("t=dev n=5 k=lock ch=0 sec=s0 ok=2 zone=255 nr=-1 name=%2"),
+                r) == ZwaveParse::Partial);
+    CHECK(r.device.kind == ZwaveKind::Lock && r.device.channels == 1 &&
+          !r.device.controllable && r.device.zone == kZwaveZoneUnknown &&
+          r.device.reachable == ZwaveReachable::Unknown &&
+          r.device.recordCount == kZwaveCountUnknown &&
+          r.device.name[0] == '\0');
+    CHECK(parse(ZR("t=cap n=8 c=0 p=heat min=1.0 max=2.0 step=0.0"), r) ==
+          ZwaveParse::Partial);
+    CHECK(r.capability.minimum == 10 && r.capability.maximum == 20 &&
+          r.capability.step == kZwaveUnknown);
 }
 
 static void testValues() {
@@ -805,9 +830,11 @@ static void testGaps() {
         feedPage(table, kPage1, kEnd1, 0);
         take(table, Step::List, 30);
         feedPage(table, kPage2, kEnd2);
-        CHECK(!table.listKnown());
+        // After the last one the other devices can be used.
+        CHECK(table.listKnown() == (list == 2));
     }
-    CHECK(table.incompleteListCount() == 3);
+    CHECK(table.incompleteListCount() == 3 && table.listCount() == 1 &&
+          table.completeListsInRow() == 0);
     // The stray value of node 5 still has no device.
     take(table, Step::Get, 5);
     CHECK(table.checkTimeout(5000) && wants(table, Step::None));
@@ -1348,6 +1375,15 @@ static void testSet() {
     // No switch for all relays together.
     CHECK(set(table, 20, 0, P::On, 1) == ZwaveCheck::Property);
     CHECK(set(table, 5, 0, P::Level, 1) == ZwaveCheck::Property);
+    // That is only about relays.
+    feed(table, ZR("t=dev n=30 k=thermostat ch=2 sec=s2a ok=1 zone=0 nr=10 name=Living"));
+    feed(table, ZR("t=cap n=30 c=0 p=mode vals=off,heat"));
+    feed(table, ZR("t=cap n=30 c=0 p=heat min=45.0 max=85.0 step=1.0"));
+    CHECK(set(table, 30, 0, P::Mode, kZwaveModeHeat) == ZwaveCheck::Ok);
+    CHECK(set(table, 30, 0, P::Heat, 700) == ZwaveCheck::Ok);
+    CHECK(set(table, 30, 1, P::Heat, 700) == ZwaveCheck::Node);
+    feed(table, kPage2[0]);
+    feedPage(table, kPage2, kEnd2);
     CHECK(set(table, 6, 0, P::On, 1) == ZwaveCheck::Property);
     CHECK(set(table, 9, 0, P::Battery, 1) == ZwaveCheck::Property);
     CHECK(set(table, 14, 0, P::Open, 1) == ZwaveCheck::Property);

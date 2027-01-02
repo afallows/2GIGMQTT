@@ -21,12 +21,26 @@ class ZwaveService {
     static constexpr uint32_t kHelloRetryMs = 30000;
     static constexpr uint8_t kHelloTries = 3;
     static constexpr uint32_t kListIntervalMs = 10UL * 60UL * 1000UL;
+    static constexpr uint32_t kListSoonMs = 60000;
+    // At most one hello in this time to set the panel's clock right.
+    static constexpr uint32_t kClockIntervalMs = 60000;
+    // A steady stream of commands lets a read through after this time, for
+    // which it pauses at most as long as the second.
+    static constexpr uint32_t kReadMaxWaitMs = 60000;
+    static constexpr uint32_t kHoldMs = 10000;
+
+    // Gets the parts of a line that are not records, such as another line that
+    // lost its own line end. damaged: it may hold pieces of a record.
+    using TextHandler = void (*)(void* context, const char* text,
+                                 size_t length, bool damaged);
 
     void begin(uint32_t random) { control_.begin(random); }
 
-    // True when the line holds a record, good or damaged. No other parser may
-    // see it then: a lock's "unlocked" looks like the panel's debug unlock.
-    bool handleLine(const char* line, size_t length, uint32_t nowMs);
+    // True when the line holds a record, good or damaged. Other parsers may
+    // only see what onText gets then: a lock's "unlocked" looks like the
+    // panel's debug unlock.
+    bool handleLine(const char* line, size_t length, uint32_t nowMs,
+                    TextHandler onText = nullptr, void* context = nullptr);
     // A change to Open starts a new sync. The regular check of the debug
     // unlock is no change, so a stock panel isn't asked again each time.
     void setLink(ZwaveLink link, uint32_t nowMs);
@@ -40,6 +54,8 @@ class ZwaveService {
     void sent(uint32_t nowMs);
 
     void request(const char* json, size_t length, uint32_t nowMs);
+    // The next regular list comes within a minute.
+    void listSoon(uint32_t nowMs);
 
     ZwaveLink link() const { return link_; }
     ZwaveSupport support() const { return support_; }
@@ -71,6 +87,11 @@ class ZwaveService {
     uint32_t nextListMs_ = 0;
     uint32_t listsBefore_ = 0;
     uint32_t damaged_ = 0;
+    bool clockWanted_ = false;  // A hello is wanted for the uptime only.
+    bool clockSent_ = false;
+    bool clockAsked_ = false;  // clockAskedMs_ holds a time.
+    uint32_t clockAskedMs_ = 0;
+    uint32_t readWaitingMs_ = 0;  // Since when a read has been waiting.
     Line line_ = Line::None;
     ZwaveStep step_{ZwaveStepKind::None, 0};
     char text_[kZwaveCommandSize]{};
@@ -78,4 +99,6 @@ class ZwaveService {
     void startHello(uint32_t nowMs);
     void applyHello(ZwaveDevices::Outcome outcome, uint32_t nowMs);
     void loseSync();
+    void askClock(uint32_t nowMs);
+    bool readWaiting() const;
 };

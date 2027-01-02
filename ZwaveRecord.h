@@ -19,12 +19,15 @@ constexpr int16_t kZwaveUnknown = INT16_MIN;
 // "bat=low": the device gave a warning instead of a percentage.
 constexpr int16_t kZwaveBatteryLow = -1;
 constexpr uint8_t kZwaveZoneUnknown = 255;
+constexpr uint16_t kZwaveCountUnknown = UINT16_MAX;
 
 enum class ZwaveParse : uint8_t {
     NoMarker,     // Not a record; let the other parsers have the line.
     Damaged,      // Marker found, but cut, overlong or checksum wrong.
     Malformed,    // Checksum good, contents break the format: a panel bug.
     UnknownType,  // Good record of a type this version does not know.
+    Partial,      // A dev, cap or st record whose node can be read, but not
+                  // all else. What can't be read is unknown in the record.
     Valid,
 };
 
@@ -79,7 +82,8 @@ struct ZwaveDeviceRecord {
     ZwaveReachable reachable;
     uint8_t zone;  // 0 = no alarm zone, kZwaveZoneUnknown = not known.
     bool controllable;
-    uint16_t recordCount;  // cap and st records that belong to it.
+    // cap and st records that belong to it, or kZwaveCountUnknown.
+    uint16_t recordCount;
     // Valid UTF-8 without control characters (below 0x20, and 0x7F); each
     // such byte arrives as '?'. Quotes and backslashes are possible: escape
     // them for JSON. May be empty.
@@ -156,9 +160,10 @@ uint16_t zwaveCrc16(const char* data, size_t length);
 // Reads the next record of a line. A line can hold several when a line end was
 // lost, so start with offset 0 and repeat until the answer is NoMarker. The
 // line needs no terminator and may hold any bytes. record is only meaningful
-// when the answer is Valid.
+// when the answer is Valid or Partial. start gets the place of the marker; the
+// record ends at offset, unless it is Damaged: then there is no telling.
 ZwaveParse parseZwaveRecord(const char* line, size_t length, size_t& offset,
-                            ZwaveRecord& record);
+                            ZwaveRecord& record, size_t* start = nullptr);
 
 // The words used in the records, for topics and JSON. Unknown gives "unknown".
 const char* zwaveWord(ZwaveKind kind);

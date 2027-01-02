@@ -9,6 +9,9 @@ class Gc2ConsoleParser {
     explicit Gc2ConsoleParser(Gc2State& state) : state_(state) {}
 
     void processLine(const String& line);
+    // The same for a part of a line, which is not counted. True when it means
+    // something.
+    bool processText(const String& text);
     void noteBridgeCommand(const String& action);
     void beginTroubleSnapshot();
     void beginAlarmMemorySnapshot();

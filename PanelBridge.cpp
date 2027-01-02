@@ -605,17 +605,41 @@ void PanelBridge::processPanelByte(uint8_t value) {
 void PanelBridge::inspectPanelLine(const String& line) {
     // Before everything else, also when damaged: the code below would take a
     // lock's "val=unlocked" for the panel's debug unlock.
-    if (zwave_.handleLine(line.c_str(), line.length(), millis())) {
+    // What else is on the line is still read, because a zone or alarm message
+    // that lost its line end is never repeated.
+    const auto readText = [](void* context, const char* text, size_t length,
+                             bool damaged) {
+        String part;
+        part.reserve(length);
+        for (size_t index = 0; index < length; ++index) part += text[index];
+        part.trim();
+        if (part.isEmpty()) return;
+        PanelBridge& bridge = *static_cast<PanelBridge*>(context);
+        if (!bridge.parser_.processText(part) && damaged) {
+            // A row of the zone list has to be at the start.
+            const int zoneAt = part.indexOf("Zone ");
+            if (zoneAt > 0) bridge.parser_.processText(part.substring(zoneAt));
+        }
+        bridge.inspectPanelText(part, !damaged);
+    };
+    if (zwave_.handleLine(line.c_str(), line.length(), millis(), readText,
+                          this)) {
         state_.notePanelLine(true);
         return;
     }
     parser_.processLine(line);
+    inspectPanelText(line, true);
+}
 
+// mayUnlock is false when the text can hold a piece of a Z-Wave record.
+void PanelBridge::inspectPanelText(const String& line, bool mayUnlock) {
     if (line.indexOf("TROUBLE_MEMORY_UPDATED") >= 0) {
         nextZoneTroublePollAt_ = millis();
+        troubleMemoryChanged_ = true;
     }
     if (line.indexOf("ALARM_MEMORY_UPDATED") >= 0) {
         nextAlarmMemoryPollAt_ = millis();
+        alarmMemoryChanged_ = true;
     }
     if (line.indexOf("UI TIMER lag") >= 0) {
         // The panel's UI task is running behind; sustained load from here is
@@ -629,11 +653,14 @@ void PanelBridge::inspectPanelLine(const String& line) {
 
     String lowercase = line;
     lowercase.toLowerCase();
-    if ((unlockPhase_ == UnlockPhase::WaitUnlock ||
+    if (mayUnlock &&
+        (unlockPhase_ == UnlockPhase::WaitUnlock ||
          unlockPhase_ == UnlockPhase::SendVerification ||
          unlockPhase_ == UnlockPhase::WaitVerification) &&
-        // The console may echo a zwb_set that unlocks a door.
+        // The console may echo a zwb_set that unlocks a door, and a record
+        // may have lost its marker.
         lowercase.indexOf("zwb_") < 0 &&
+        lowercase.indexOf("val=unlocked") < 0 &&
         (lowercase.indexOf("unlocked") >= 0 ||
          lowercase.indexOf("not locked") >= 0)) {
         debugLockState_ = 2;
@@ -683,7 +710,8 @@ void PanelBridge::inspectPanelLine(const String& line) {
             ++position;
         }
         if (position < static_cast<int>(line.length())) {
-            debugLockState_ = line.substring(position).toInt();
+            const int state = line.substring(position).toInt();
+            if (mayUnlock || state != 2) debugLockState_ = state;
         }
     }
 
@@ -758,7 +786,9 @@ bool PanelBridge::sendBridgeCommand(const String& command) {
 
 bool PanelBridge::sendMonitorCommand(const char* command) {
     if (txMode_ != TxMode::Monitor || command == nullptr) return false;
-    return sendBridgeCommand(String(command));
+    if (!sendBridgeCommand(String(command))) return false;
+    lastPollAt_ = lastPanelCommandAt_;
+    return true;
 }
 
 void PanelBridge::processMonitorPolling() {
@@ -791,6 +821,7 @@ void PanelBridge::processMonitorPolling() {
     if (deadlineReached(nextZoneTroublePollAt_) &&
         sendMonitorCommand("trouble_memory")) {
         parser_.beginTroubleSnapshot();
+        troubleMemoryChanged_ = false;
         nextZoneTroublePollAt_ = millis() + AppConfig::kZoneTroubleRefreshMs;
         return;
     }
@@ -808,6 +839,7 @@ void PanelBridge::processMonitorPolling() {
     if (deadlineReached(nextAlarmMemoryPollAt_) &&
         sendMonitorCommand("alarm_memory")) {
         parser_.beginAlarmMemorySnapshot();
+        alarmMemoryChanged_ = false;
         nextAlarmMemoryPollAt_ = millis() + AppConfig::kAlarmMemoryRefreshMs;
     }
 }
@@ -819,6 +851,30 @@ bool PanelBridge::monitorPollDue() const {
           nextSounderStatusPollAt_, nextPanelStatusPollAt_,
           nextAlarmMemoryPollAt_}) {
         if (deadlineReached(deadline)) return true;
+    }
+    return false;
+}
+
+bool PanelBridge::monitorPollLate() const {
+    if (txMode_ != TxMode::Monitor) return false;
+    if (troubleMemoryChanged_ || alarmMemoryChanged_) return true;
+    const struct {
+        uint32_t deadline;
+        uint32_t interval;
+    } polls[] = {
+        {nextZoneMetadataPollAt_, AppConfig::kZoneMetadataRefreshMs},
+        {nextZoneStatePollAt_, AppConfig::kZoneStateRefreshMs},
+        {nextZoneTroublePollAt_, AppConfig::kZoneTroubleRefreshMs},
+        {nextSounderStatusPollAt_, AppConfig::kSounderStatusRefreshMs},
+        {nextPanelStatusPollAt_, AppConfig::kPanelStatusRefreshMs},
+        {nextAlarmMemoryPollAt_, AppConfig::kAlarmMemoryRefreshMs},
+    };
+    for (const auto& poll : polls) {
+        const uint32_t allowed =
+            poll.interval < AppConfig::kMonitorPollMaxDelayMs
+                ? poll.interval
+                : AppConfig::kMonitorPollMaxDelayMs;
+        if (deadlineReached(poll.deadline + allowed)) return true;
     }
     return false;
 }
@@ -847,12 +903,12 @@ void PanelBridge::processZwave() {
     }
 
     // The polls need a pause, which a steady stream of commands never leaves.
-    // Hold the commands back once the zone poll is a whole interval late.
+    // Hold the commands back once one is late, but let one through between two
+    // late polls: a lock command doesn't live long enough to wait for several.
     const bool lagging = !deadlineReached(pollBackoffUntil_);
-    const bool zonePollLate =
-        txMode_ == TxMode::Monitor && !lagging &&
-        deadlineReached(nextZoneStatePollAt_ + AppConfig::kZoneStateRefreshMs);
-    if (!zonePollLate) {
+    const bool pollFirst = !lagging && monitorPollLate() &&
+                           lastPollAt_ != lastPanelCommandAt_;
+    if (!pollFirst) {
         const char* command = zwave_.nextCommand(millis());
         if (command != nullptr) {
             if (sendBridgeCommand(command)) zwave_.sent(lastPanelCommandAt_);
@@ -861,7 +917,7 @@ void PanelBridge::processZwave() {
     }
 
     // Reading the devices takes turns with the polls.
-    if (lagging ||
+    if (lagging || pollFirst ||
         millis() - lastPanelCommandAt_ < AppConfig::kMonitorPollSpacingMs ||
         (zwaveReadSentAt_ == lastPanelCommandAt_ && monitorPollDue())) {
         return;

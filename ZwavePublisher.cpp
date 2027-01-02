@@ -208,7 +208,7 @@ void ZwavePublisher::makeStatus(const ZwaveService& service,
               static_cast<unsigned long>(now.build));
     uint8_t count = 0;
     for (uint8_t node = 1; node <= kZwaveMaxNode; ++node) {
-        if (!nodes_[node].listed) continue;
+        if (!isListed(service.devices(), node)) continue;
         out.print(count++ == 0 ? "%u" : ",%u", node);
     }
     out.print("],\"device_count\":%u,\"lists\":%lu,\"damaged_records\":%lu,"
@@ -225,7 +225,13 @@ void ZwavePublisher::reset() {
     memset(configRevision_, 0, sizeof(configRevision_));
     memset(reachableRevision_, 0, sizeof(reachableRevision_));
     memset(valueRevision_, 0, sizeof(valueRevision_));
-    for (Node& node : nodes_) node.listed = false;
+    for (Node& node : nodes_) {
+        node.listed = false;
+        node.offline = false;
+    }
+    // Changes from before the break would look like new ones. The current
+    // state is published anyway.
+    dropTransitions_ = true;
     statusPublished_ = false;
     nodesChanged_ = false;
     nodeCleared_ = false;
@@ -259,6 +265,11 @@ bool ZwavePublisher::next(ZwaveService& service, uint32_t nowMs,
         return true;
     }
     ZwaveDevices& devices = service.devices();
+    if (dropTransitions_) {
+        ZwaveDevices::Transition transition;
+        while (devices.peekTransition(transition)) devices.popTransition();
+        dropTransitions_ = false;
+    }
     if (nextRemoval(devices, message)) return true;
 
     // Bad news at once. Good news only after all nodes, below: a reader
@@ -276,7 +287,8 @@ bool ZwavePublisher::next(ZwaveService& service, uint32_t nowMs,
     }
     // Every record of a page that is being read can change the config.
     if (devices.waiting()) return false;
-    if (nextDevice(service, message)) return true;
+    if (now.available && nextMissing(service, nowMs, message)) return true;
+    if (nextDevice(devices, message)) return true;
     complete_ = now.available;
     const bool counted = now.lists != status_.lists ||
                          now.damaged != status_.damaged ||
@@ -306,6 +318,45 @@ bool ZwavePublisher::mustClear(const ZwaveDevices& devices,
     if (nodes_[node].kind == 0) return false;
     const ZwaveDevice* device = devices.findDevice(node);
     return device == nullptr || storedKind(*device) != nodes_[node].kind;
+}
+
+// A node that the panel has not listed yet keeps its place, until it is sure
+// that it is gone: a reader would delete the device, with its settings.
+bool ZwavePublisher::isListed(const ZwaveDevices& devices,
+                              uint8_t node) const {
+    return nodes_[node].listed ||
+           (nodes_[node].remembered && node != clearNode_ &&
+            (devices.findDevice(node) == nullptr || !mustClear(devices, node)));
+}
+
+// Devices that went away while the bridge was off. One list can lack a device,
+// as when the panel is still starting, so it takes two in a row. Until then
+// their old values must not pass for current ones.
+bool ZwavePublisher::nextMissing(ZwaveService& service, uint32_t nowMs,
+                                 Message& message) {
+    const ZwaveDevices& devices = service.devices();
+    for (uint8_t node = 1; node <= kZwaveMaxNode; ++node) {
+        if (!mustClear(devices, node)) continue;
+        const bool replaced = devices.findDevice(node) != nullptr;
+        if (replaced || devices.completeListsInRow() >= 2) {
+            startClear(devices, node);
+            makeClear(message);
+            return true;
+        }
+        if (devices.completeListsInRow() == 1 &&
+            askedList_ != devices.listCount()) {
+            askedList_ = devices.listCount();
+            service.listSoon(nowMs);
+        }
+        if (nodes_[node].offline) continue;
+        snprintf(message.topic, sizeof(message.topic),
+                 "zwave/%03u/availability", node);
+        snprintf(message.payload, sizeof(message.payload), "offline");
+        missingNode_ = node;
+        kind_ = Kind::Missing;
+        return true;
+    }
+    return false;
 }
 
 void ZwavePublisher::startClear(const ZwaveDevices& devices, uint8_t node) {
@@ -380,18 +431,8 @@ bool ZwavePublisher::nextReport(const ZwaveControl& control,
     return true;
 }
 
-bool ZwavePublisher::nextDevice(const ZwaveService& service,
+bool ZwavePublisher::nextDevice(const ZwaveDevices& devices,
                                 Message& message) {
-    const ZwaveDevices& devices = service.devices();
-    // Devices that went away while the bridge was off. Only a complete list
-    // can tell.
-    for (uint8_t node = 1; service.available() && node <= kZwaveMaxNode;
-         ++node) {
-        if (!mustClear(devices, node)) continue;
-        startClear(devices, node);
-        makeClear(message);
-        return true;
-    }
     if (statesDue_ && devices.deviceAt(statesSlot_) == nullptr) {
         statesDue_ = false;
     }
@@ -449,6 +490,7 @@ void ZwavePublisher::listIfComplete(const ZwaveDevices& devices) {
         return;
     }
     nodes_[device->info.node].listed = true;
+    nodes_[device->info.node].remembered = false;
     nodesChanged_ = true;
 }
 
@@ -484,7 +526,7 @@ void ZwavePublisher::published(ZwaveService& service, uint32_t nowMs) {
             Node& node = nodes_[device->info.node];
             const uint8_t relays = relayCount(*device);
             if (node.kind != storedKind(*device) || node.channels < relays) {
-                node.kind = storedKind(*device);
+                node.kind = storedKind(*device) & 0x0F;
                 if (node.channels < relays) node.channels = relays;
                 memoryChanged_ = true;
             }
@@ -512,6 +554,7 @@ void ZwavePublisher::published(ZwaveService& service, uint32_t nowMs) {
             reachableRevision_[slot_] = device->reachableRevision;
             listIfComplete(devices);
             break;
+        case Kind::Missing: nodes_[missingNode_].offline = true; break;
         case Kind::Status:
             status_ = currentStatus(service);
             statusPublished_ = true;
@@ -535,7 +578,9 @@ void ZwavePublisher::restoreMemory(const uint8_t* data, size_t length) {
             channels > kZwaveMaxChannel) {
             continue;
         }
-        nodes_[node] = Node{kind, channels, false};
+        nodes_[node].kind = kind & 0x0F;
+        nodes_[node].channels = channels;
+        nodes_[node].remembered = true;
     }
 }
 

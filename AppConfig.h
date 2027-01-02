@@ -50,6 +50,9 @@ constexpr uint32_t kArmFlagsReplyWaitMs = 2000;
 constexpr uint32_t kPanelQuietBeforeCommandMs = 250;
 constexpr uint32_t kPanelQuietMaxWaitMs = 10000;
 constexpr uint32_t kMonitorPollSpacingMs = 5000;
+// Z-Wave commands hold back once a poll is overdue by its own interval, or by
+// this for the slower ones.
+constexpr uint32_t kMonitorPollMaxDelayMs = 60000;
 constexpr uint32_t kPanelLagBackoffMs = 60000;
 constexpr uint32_t kDebugUnlockInitialDelayMs = 1000;
 constexpr uint32_t kDebugUnlockCheckIntervalMs = 5UL * 60UL * 1000UL;

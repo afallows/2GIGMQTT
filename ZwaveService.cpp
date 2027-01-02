@@ -9,22 +9,45 @@ bool isDue(uint32_t deadline, uint32_t nowMs) {
 // ---- Panel to bridge ----
 
 bool ZwaveService::handleLine(const char* line, size_t length,
-                              uint32_t nowMs) {
+                              uint32_t nowMs, TextHandler onText,
+                              void* context) {
     size_t offset = 0;
+    size_t textAt = 0;  // Start of the text that is not passed on yet.
     bool found = false;
+    bool cut = false;  // From the first damaged record to the line's end.
     while (true) {
         ZwaveRecord record;
+        size_t start = length;
         const ZwaveParse result =
-            parseZwaveRecord(line, length, offset, record);
-        if (result == ZwaveParse::NoMarker) return found;
+            parseZwaveRecord(line, length, offset, record, &start);
+        if (result == ZwaveParse::NoMarker && !found) return false;
         found = true;
-        if (result == ZwaveParse::Damaged || result == ZwaveParse::Malformed) {
+        // Where a damaged record ends is not known, so it stays in the text.
+        // Not so what comes before the first one.
+        const bool damaged = result == ZwaveParse::Damaged;
+        if (!damaged || !cut) {
+            if (onText != nullptr && start > textAt) {
+                onText(context, line + textAt, start - textAt, cut);
+            }
+            textAt = damaged ? start : offset;
+        }
+        if (result == ZwaveParse::NoMarker) return true;
+        if (damaged) cut = true;
+        if (damaged || result == ZwaveParse::Malformed ||
+            result == ZwaveParse::Partial) {
             ++damaged_;
         }
-        if (result != ZwaveParse::Valid) continue;
+        if (result != ZwaveParse::Valid && result != ZwaveParse::Partial) {
+            continue;
+        }
         if (record.type == ZwaveRecordType::Ack ||
             record.type == ZwaveRecordType::Result) {
             control_.applyReply(record, nowMs);
+            if (record.type == ZwaveRecordType::Ack &&
+                record.reply.reply == ZwaveReply::No &&
+                record.reply.reason == ZwaveReason::Late) {
+                askClock(nowMs);
+            }
             continue;
         }
         const ZwaveDevices::Outcome outcome = devices_.apply(record, nowMs);
@@ -46,11 +69,31 @@ void ZwaveService::applyHello(ZwaveDevices::Outcome outcome, uint32_t nowMs) {
     if (outcome == ZwaveDevices::Outcome::Applied && !helloHeard_) {
         devices_.requestList();
     }
+    // One for the clock must not put the regular list off each time.
+    if (outcome != ZwaveDevices::Outcome::Applied || !helloHeard_) {
+        nextListMs_ = nowMs + kListIntervalMs;
+    }
+    clockWanted_ = false;
+    clockSent_ = false;
     support_ = ZwaveSupport::Yes;
     helloWanted_ = false;
     helloSent_ = false;
     helloHeard_ = link_ == ZwaveLink::Open && devices_.ready();
-    nextListMs_ = nowMs + kListIntervalMs;
+}
+
+// The uptime is taken to be that of the moment the record was read. After a
+// long stall of the bridge that is too late, and commands would arrive at the
+// panel with an expiry time that has passed.
+void ZwaveService::askClock(uint32_t nowMs) {
+    if (clockAsked_ && nowMs - clockAskedMs_ < kClockIntervalMs) return;
+    clockWanted_ = true;
+    clockAsked_ = true;
+    clockAskedMs_ = nowMs;
+}
+
+void ZwaveService::listSoon(uint32_t nowMs) {
+    if (isDue(nextListMs_, nowMs + kListSoonMs)) return;
+    nextListMs_ = nowMs + kListSoonMs;
 }
 
 void ZwaveService::setLink(ZwaveLink link, uint32_t nowMs) {
@@ -59,6 +102,8 @@ void ZwaveService::setLink(ZwaveLink link, uint32_t nowMs) {
     helloWanted_ = false;
     helloSent_ = false;
     helloHeard_ = false;
+    clockWanted_ = false;
+    clockSent_ = false;
     loseSync();
     if (link == ZwaveLink::Off) control_.cancelWaiting();
     if (link == ZwaveLink::Open) startHello(nowMs);
@@ -76,6 +121,12 @@ void ZwaveService::startHello(uint32_t nowMs) {
 void ZwaveService::loop(uint32_t nowMs) {
     devices_.checkTimeout(nowMs);
     control_.loop(nowMs);
+    // A read that can't go out even then, on a busy panel, gives the commands
+    // another turn.
+    if (!readWaiting() ||
+        nowMs - readWaitingMs_ >= kReadMaxWaitMs + kHoldMs) {
+        readWaitingMs_ = nowMs;
+    }
     if (link_ != ZwaveLink::Open) return;
 
     if (helloSent_ && nowMs - helloSentMs_ >= kHelloTimeoutMs) {
@@ -117,8 +168,22 @@ void ZwaveService::request(const char* json, size_t length, uint32_t nowMs) {
     control_.request(json, length, devices_, reason, nowMs);
 }
 
+bool ZwaveService::readWaiting() const {
+    return link_ == ZwaveLink::Open && synced_ && !devices_.waiting() &&
+           (control_.pollNode() != 0 ||
+            devices_.nextStep().kind != ZwaveStepKind::None);
+}
+
 const char* ZwaveService::nextCommand(uint32_t nowMs) {
     if (!available()) return nullptr;
+    // The next one would be too late as well.
+    if ((clockWanted_ || clockSent_) && nowMs - clockAskedMs_ < kHoldMs) {
+        return nullptr;
+    }
+    if (nowMs - readWaitingMs_ >= kReadMaxWaitMs && !control_.lockWaiting() &&
+        !control_.awaitingAck()) {
+        return nullptr;
+    }
     line_ = Line::Command;
     return control_.nextLine(devices_, nowMs);
 }
@@ -131,6 +196,12 @@ const char* ZwaveService::nextRead(uint32_t nowMs) {
     }
     if (!helloWanted_) {
         if (!helloHeard_) return nullptr;
+        if (clockWanted_) {
+            // Nothing is lost when this one gets no answer.
+            line_ = Line::Step;
+            step_ = kZwaveHelloStep;
+            return buildZwaveStep(step_, text_) ? text_ : nullptr;
+        }
         step_ = devices_.nextStep();
         // The panel restarted, which an end record gave away.
         if (step_.kind == ZwaveStepKind::Hello) startHello(nowMs);
@@ -154,6 +225,7 @@ const char* ZwaveService::nextRead(uint32_t nowMs) {
 }
 
 void ZwaveService::sent(uint32_t nowMs) {
+    if (line_ == Line::Step || line_ == Line::Poll) readWaitingMs_ = nowMs;
     switch (line_) {
         case Line::None: break;
         case Line::Hello:
@@ -161,7 +233,13 @@ void ZwaveService::sent(uint32_t nowMs) {
             helloSentMs_ = nowMs;
             ++helloTries_;
             break;
-        case Line::Step: devices_.begin(step_, nowMs); break;
+        case Line::Step:
+            if (step_.kind == ZwaveStepKind::Hello) {
+                clockWanted_ = false;
+                clockSent_ = true;
+            }
+            devices_.begin(step_, nowMs);
+            break;
         case Line::Poll: control_.popPoll(step_.node); break;
         case Line::Command: control_.sent(nowMs); break;
     }

@@ -967,7 +967,10 @@ void Gc2ConsoleParser::processLine(const String& input) {
     String line = input;
     line.trim();
     if (line.isEmpty()) return;
+    state_.notePanelLine(processText(line));
+}
 
+bool Gc2ConsoleParser::processText(const String& line) {
     learnZoneType(line);
     bool recognized = parseZoneInfo(line);
     if (!recognized) recognized = parseZonePacket(line);
@@ -1017,5 +1020,5 @@ void Gc2ConsoleParser::processLine(const String& input) {
         }
     }
 
-    state_.notePanelLine(recognized);
+    return recognized;
 }

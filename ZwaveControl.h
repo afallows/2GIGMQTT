@@ -68,6 +68,11 @@ class ZwaveControl {
     // Ends the commands that were not sent.
     void cancelWaiting();
 
+    // A lock command goes out next. Those don't wait for anything else.
+    bool lockWaiting() const;
+    // Of the command that waits for its ack, or null.
+    const char* activeRequestId() const;
+
     // Devices to ask for their state, because a command got no answer.
     uint8_t pollNode() const;
     void popPoll(uint8_t node);
@@ -109,7 +114,9 @@ class ZwaveControl {
     // for a damaged line carries no id.
     uint8_t active_ = kNone;
     uint8_t sends_ = 0;
-    uint8_t damaged_ = 0;
+    uint8_t damaged_ = 0;         // Sends the panel called damaged.
+    bool sendDamaged_ = false;    // The last one is among them.
+    bool damageUnclear_ = false;  // More such answers than sends.
     bool resend_ = false;
     uint32_t firstSentMs_ = 0;
     uint32_t lastSentMs_ = 0;
@@ -121,12 +128,14 @@ class ZwaveControl {
     uint8_t findId(uint16_t id) const;
     uint8_t runningCount() const;
     bool lineExpired(uint32_t nowMs) const;
+    bool surelyDamaged() const;
     void advanceId(uint16_t steps);
+    void addWaiting(uint8_t index);
     void removeWaiting(uint8_t position);
     void retryWithNewId();
     void awaitResult(uint32_t nowMs);
     void applyAck(const ZwaveReplyRecord& reply, uint32_t nowMs);
-    void applyDamaged(uint32_t nowMs);
+    void applyDamaged();
     void finish(uint8_t index, ZwaveStatus status,
                 ZwaveFailure failure = ZwaveFailure::None);
     void noAnswer(uint8_t index);

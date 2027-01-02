@@ -35,7 +35,7 @@ The bridge publishes `config`, `state` and `availability` of a node before the `
 - `channels`: 2 or more means a multi-relay device; its relays are channels 1, 2 and so on.
 - `zone`: the alarm zone this sensor is linked to, `0` for none, or `null` while the panel doesn't know. Don't create or remove a contact entity while it is `null`.
 - `security`: `none`, `s0`, `s2u`, `s2a`, `s2c` or `unknown`.
-- `controllable`: whether the panel can control this device at all.
+- `controllable`: whether the panel can control this device at all. For a lock it can change to `false` after the first command, when the panel refuses it because the lock was added without encryption.
 - `capabilities` is `{}` for anything but a thermostat. An unknown limit is `null`.
 - An empty message means the node was removed.
 
@@ -89,7 +89,7 @@ Not retained. Asks one device for its current state, for example to bring a devi
 {"node":20}
 ```
 
-- It is read as strictly as `zwave/set`, and ignored for an unknown node, while `available` or `control` is `false`, and for 5 seconds after the last ping of the same node.
+- It is read as strictly as `zwave/set`, and ignored for an unknown node, while `available` or `control` is `false`, and for 5 seconds after the last ping of the same node was sent to the panel.
 - There is no answer of its own, and nothing in `command_status`. A device that answers shows up in its `state` and `availability`. No answer changes nothing.
 - It works while the device is `offline`. Only send it when a person asks for it, never on a timer: it uses up lock batteries.
 - The panel sends nothing to a sleeping battery device.
@@ -121,7 +121,7 @@ Every accepted `zwave/set` message ends with exactly one `done`, `failed`, `no_a
 | `property` | The device doesn't have this property, or it can't be set |
 | `value` | Out of range or not supported by the device |
 | `not_controllable` | The panel can only show this device |
-| `dead` | The panel has marked the device as failed |
+| `dead` | The panel has marked the device as failed. Only from panel builds before 20011; later ones send the command anyway |
 | `late` | The panel got to the command too late and didn't run it |
 | `device` | The device refused or reported a failure, or the panel gave a reason the bridge doesn't know |
 | `damaged` | The command was damaged on the way, and repeating it didn't help or came too late |

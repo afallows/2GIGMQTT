@@ -54,6 +54,8 @@ class ZwaveService {
     void sent(uint32_t nowMs);
 
     void request(const char* json, size_t length, uint32_t nowMs);
+    // One zwave/ping message. Nothing is reported, also not a refusal.
+    void ping(const char* json, size_t length);
     // The next regular list comes within a minute.
     void listSoon(uint32_t nowMs);
 
@@ -94,6 +96,7 @@ class ZwaveService {
     uint32_t readWaitingMs_ = 0;  // Since when a read has been waiting.
     Line line_ = Line::None;
     ZwaveStep step_{ZwaveStepKind::None, 0};
+    bool stepFirst_ = false;  // The last read was a poll.
     char text_[kZwaveCommandSize]{};
 
     void startHello(uint32_t nowMs);

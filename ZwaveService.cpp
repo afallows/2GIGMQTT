@@ -42,7 +42,8 @@ bool ZwaveService::handleLine(const char* line, size_t length,
         }
         if (record.type == ZwaveRecordType::Ack ||
             record.type == ZwaveRecordType::Result) {
-            control_.applyReply(record, nowMs);
+            const uint8_t refused = control_.applyReply(record, nowMs);
+            if (refused != 0) devices_.refuseLock(refused);
             if (record.type == ZwaveRecordType::Ack &&
                 record.reply.reply == ZwaveReply::No &&
                 record.reply.reason == ZwaveReason::Late) {
@@ -59,6 +60,7 @@ bool ZwaveService::handleLine(const char* line, size_t length,
 
 void ZwaveService::loseSync() {
     control_.panelLost();
+    devices_.clearPings();
     synced_ = false;
     listsBefore_ = devices_.listCount();
 }
@@ -120,6 +122,7 @@ void ZwaveService::startHello(uint32_t nowMs) {
 
 void ZwaveService::loop(uint32_t nowMs) {
     devices_.checkTimeout(nowMs);
+    devices_.checkPings(nowMs);
     control_.loop(nowMs);
     // A read that can't go out even then, on a busy panel, gives the commands
     // another turn.
@@ -168,6 +171,12 @@ void ZwaveService::request(const char* json, size_t length, uint32_t nowMs) {
     control_.request(json, length, devices_, reason, nowMs);
 }
 
+void ZwaveService::ping(const char* json, size_t length) {
+    if (!available() || !controllable()) return;
+    const uint8_t node = ZwaveControl::readPing(json, length);
+    if (node != 0 && devices_.ping(node)) control_.askState(node);
+}
+
 bool ZwaveService::readWaiting() const {
     return link_ == ZwaveLink::Open && synced_ && !devices_.waiting() &&
            (control_.pollNode() != 0 ||
@@ -212,7 +221,9 @@ const char* ZwaveService::nextRead(uint32_t nowMs) {
         step_ = kZwaveHelloStep;
         return buildZwaveStep(step_, text_) ? text_ : nullptr;
     }
-    while (const uint8_t node = control_.pollNode()) {
+    // Polls take turns with the lists, so that many pings can't stop those.
+    const bool pollNow = !stepFirst_ || step_.kind == ZwaveStepKind::None;
+    while (const uint8_t node = pollNow ? control_.pollNode() : 0) {
         if (buildZwavePoll(devices_, node, text_) == ZwaveCheck::Ok) {
             line_ = Line::Poll;
             step_.node = node;
@@ -239,8 +250,13 @@ void ZwaveService::sent(uint32_t nowMs) {
                 clockSent_ = true;
             }
             devices_.begin(step_, nowMs);
+            stepFirst_ = false;
             break;
-        case Line::Poll: control_.popPoll(step_.node); break;
+        case Line::Poll:
+            control_.popPoll(step_.node);
+            devices_.pollSent(step_.node, nowMs);
+            stepFirst_ = true;
+            break;
         case Line::Command: control_.sent(nowMs); break;
     }
     line_ = Line::None;

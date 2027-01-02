@@ -54,6 +54,7 @@ class MqttService {
     String zoneChimeCommandTopic_;
     String sounderVolumeCommandTopic_;
     String zwaveCommandTopic_;
+    String zwavePingTopic_;
     ZwavePublisher zwavePublisher_;
     uint8_t discoveryStage_ = 0;
     uint16_t legacyCleanupStage_ = kLegacyCleanupCount;

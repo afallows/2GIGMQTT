@@ -169,6 +169,55 @@ bool ZwaveDevices::repeatList() {
     return true;
 }
 
+bool ZwaveDevices::ping(uint8_t node) {
+    const int slot = slotOf(node);
+    if (slot < 0 || !storage_->devices[slot].described) return false;
+    ZwaveDevice::Ping& ping = storage_->devices[slot].ping;
+    if (ping != ZwaveDevice::Ping::None) return false;
+    ping = ZwaveDevice::Ping::Asked;
+    return true;
+}
+
+void ZwaveDevices::pollSent(uint8_t node, uint32_t nowMs) {
+    const int slot = slotOf(node);
+    if (slot < 0) return;
+    ZwaveDevice& device = storage_->devices[slot];
+    if (device.ping != ZwaveDevice::Ping::Asked) return;
+    device.ping = ZwaveDevice::Ping::Sent;
+    device.pingMs = nowMs;
+}
+
+void ZwaveDevices::checkPings(uint32_t nowMs) {
+    if (storage_ == nullptr) return;
+    for (ZwaveDevice& device : storage_->devices) {
+        if (device.ping < ZwaveDevice::Ping::Sent ||
+            nowMs - device.pingMs < kPingMs) {
+            continue;
+        }
+        if (device.ping == ZwaveDevice::Ping::Sent) device.needsGet = true;
+        device.ping = ZwaveDevice::Ping::None;
+    }
+}
+
+void ZwaveDevices::clearPings() {
+    if (storage_ == nullptr) return;
+    for (ZwaveDevice& device : storage_->devices) {
+        device.ping = ZwaveDevice::Ping::None;
+    }
+}
+
+void ZwaveDevices::refuseLock(uint8_t node) {
+    const int slot = slotOf(node);
+    if (slot < 0) return;
+    ZwaveDevice& device = storage_->devices[slot];
+    if (device.info.kind != ZwaveKind::Lock || device.refused) return;
+    device.refused = true;
+    device.refusedSecurity = device.info.security;
+    if (!device.info.controllable) return;
+    device.info.controllable = false;
+    device.configRevision = newRevision();
+}
+
 bool ZwaveDevices::uptime(uint32_t nowMs, uint32_t& seconds) const {
     const uint32_t age = nowMs - uptimeAtMs_;
     if (storage_ == nullptr || age > kUptimeMaxAgeMs) return false;
@@ -277,6 +326,7 @@ void ZwaveDevices::restart() {
     automaticLists_ = 0;
     completeLists_ = 0;
     clearMissed();
+    for (ZwaveDevice& device : storage_->devices) device.refused = false;
 }
 
 ZwaveDevices::Outcome ZwaveDevices::applyEnd(const ZwaveEndRecord& end,
@@ -344,6 +394,9 @@ ZwaveDevice* ZwaveDevices::deviceFor(uint8_t node, bool create) {
     ZwaveDevice& device = storage_->devices[slot];
     device.heard = true;
     device.missedLists = 0;
+    if (device.ping == ZwaveDevice::Ping::Sent) {
+        device.ping = ZwaveDevice::Ping::Answered;
+    }
     return &device;
 }
 
@@ -392,8 +445,9 @@ ZwaveDevices::Outcome ZwaveDevices::reject() {
     return Outcome::Full;
 }
 
-ZwaveDevices::Outcome ZwaveDevices::applyDevice(const ZwaveDeviceRecord& info,
-                                                uint16_t sequence) {
+ZwaveDevices::Outcome ZwaveDevices::applyDevice(
+    const ZwaveDeviceRecord& record, uint16_t sequence) {
+    ZwaveDeviceRecord info = record;
     const bool requested = belongsToRequest(info.node, sequence);
     if (requested) ++received_;
     ZwaveDevice* found = deviceFor(info.node, true);
@@ -408,6 +462,12 @@ ZwaveDevices::Outcome ZwaveDevices::applyDevice(const ZwaveDeviceRecord& info,
                              device.info.channels != info.channels);
     if (replaced) clearNode(static_cast<uint8_t>(found - storage_->devices));
     const bool fresh = replaced || !device.described;
+    // A record without a readable security doesn't say that it changed.
+    if (fresh || (info.security != ZwaveSecurity::Unknown &&
+                  info.security != device.refusedSecurity)) {
+        device.refused = false;
+    }
+    if (device.refused) info.controllable = false;
     const bool reachableChanged =
         fresh || device.info.reachable != info.reachable;
     const bool configChanged = fresh || !sameConfig(device.info, info);

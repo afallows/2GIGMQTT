@@ -59,6 +59,9 @@ struct SimDevice {
     int ok = 1;
     int zone = 0;
     int controllable = 1;
+    std::string security = "s2a";
+    bool refusesAll = false;  // A lock without encryption: no ctl, and e=prop.
+    bool present = false;     // Answers a poll, and a command while ok=0.
 };
 
 class SimPanel {
@@ -66,6 +69,7 @@ class SimPanel {
     bool stock = false;
     bool locked = false;
     bool control = true;
+    int build = 20010;  // From 20011 it also tries devices with ok=0.
     uint32_t boot = 37;
     uint32_t startedMs = 0;
     size_t pageLength = 300;  // Short, to get several pages.
@@ -140,13 +144,15 @@ class SimPanel {
             get(atoi(words[1].c_str()), at);
         } else if (words[0] == "zwb_poll") {
             polled.push_back(atoi(words[1].c_str()));
+            answerPoll(polled.back(), now + 800);
         } else if (words[0] == "zwb_set") {
             set(line, words, now);
         }
     }
 
     void hello(uint32_t at) {
-        say(at, simRecord("t=hello v=1 build=20010 boot=" +
+        say(at, simRecord("t=hello v=1 build=" +
+                          std::to_string(build) + " boot=" +
                           std::to_string(boot) + " up=" +
                           std::to_string(uptime(at) - lateMs / 1000) +
                           " set=" + (control ? "1" : "0") +
@@ -174,6 +180,16 @@ class SimPanel {
         }
     }
 
+    void answerPoll(int node, uint32_t at) {
+        if (devices.count(node) == 0 || !devices[node].present) return;
+        if (build >= 20011 && devices[node].ok == 0) {
+            devices[node].ok = 1;
+            announce(node, at);
+        }
+        const SimValue first = devices[node].values[0];
+        change(node, first.channel, first.property, first.value, at);
+    }
+
   private:
     bool push_ = false;
     unsigned sequence_ = 0;
@@ -191,9 +207,12 @@ class SimPanel {
         const SimDevice& device = devices[node];
         return "t=dev n=" + std::to_string(node) + " k=" + device.kind +
                " ch=" + std::to_string(device.channels) +
-               " sec=s2a ok=" + std::to_string(device.ok) +
+               " sec=" + device.security + " ok=" + std::to_string(device.ok) +
                " zone=" + std::to_string(device.zone) +
-               " ctl=" + std::to_string(device.controllable) + " nr=" +
+               (device.refusesAll
+                    ? std::string()
+                    : " ctl=" + std::to_string(device.controllable)) +
+               " nr=" +
                std::to_string(device.values.size() +
                               device.capabilities.size()) +
                " name=" + device.name;
@@ -286,6 +305,7 @@ class SimPanel {
         std::vector<std::string>& answers = recent_.back().answers;
         const uint32_t expiry =
             static_cast<uint32_t>(strtoul(words[6].c_str(), nullptr, 10));
+        SimDevice& target = devices[atoi(words[2].c_str())];
         if (refuseIds > 0) {
             --refuseIds;
             answers.push_back(no + "dup");
@@ -293,11 +313,24 @@ class SimPanel {
             answers.push_back(no + "late");
         } else if (!refusal.empty()) {
             answers.push_back(no + refusal);
+        } else if (target.refusesAll) {
+            answers.push_back(no + "prop");
+        } else if (target.ok == 0 && build < 20011) {
+            answers.push_back(no + "dead");
         } else {
             answers.push_back("t=ack id=" + id + " r=ok");
         }
         reply(answers[0], at);
         if (answers[0].find("r=ok") == std::string::npos || neverAct) return;
+        if (target.ok == 0) {
+            if (!target.present) {
+                answers.push_back("t=res id=" + id + " r=time");
+                reply(answers[1], at + 10000);
+                return;
+            }
+            target.ok = 1;
+            announce(atoi(words[2].c_str()), at + 100);
+        }
         if (resultWord == "ok") ++ran[id];
         const std::string result = "t=res id=" + id + " r=" + resultWord;
         answers.push_back(result);

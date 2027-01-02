@@ -27,6 +27,12 @@ struct ZwaveDevice {
     bool needsGet;
     uint8_t missedLists;
     uint16_t received;  // cap and st records in the current page or get.
+    // The panel refused a lock command, which it can't know in advance for a
+    // lock that was added without encryption.
+    bool refused;
+    ZwaveSecurity refusedSecurity;
+    enum class Ping : uint8_t { None, Asked, Sent, Answered } ping;
+    uint32_t pingMs;  // When it was sent.
 };
 
 struct ZwaveValue {
@@ -69,6 +75,8 @@ class ZwaveDevices {
     static constexpr uint8_t kMaxValues = 160;
     static constexpr uint8_t kMaxCapabilities = 32;
     static constexpr uint8_t kMaxQueuedTransitions = 32;
+    // How long a pinged device gets to answer, and other pings are ignored.
+    static constexpr uint32_t kPingMs = 5000;
     // Silence after which a command counts as unanswered. A page takes about
     // a second.
     static constexpr uint32_t kAnswerTimeoutMs = 5000;
@@ -112,6 +120,17 @@ class ZwaveDevices {
     bool waiting() const { return request_ != ZwaveStepKind::None; }
     // Reads everything again; for the regular list every ten minutes.
     void requestList();
+
+    // A ping is a zwb_poll someone asked for. False when it has to be ignored.
+    // A device that stays silent after it is read once from the panel.
+    bool ping(uint8_t node);
+    void pollSent(uint8_t node, uint32_t nowMs);
+    void checkPings(uint32_t nowMs);
+    void clearPings();
+
+    // The panel can't control this lock: shown as such until the panel
+    // restarts or the lock becomes a different device.
+    void refuseLock(uint8_t node);
 
     // All devices have been read since the last panel start.
     bool listKnown() const { return listKnown_; }
@@ -200,7 +219,7 @@ class ZwaveDevices {
     void noteLastSequence(uint16_t sequence);
     void restart();
     Outcome applyHello(const ZwaveHelloRecord& hello, uint32_t nowMs);
-    Outcome applyDevice(const ZwaveDeviceRecord& info, uint16_t sequence);
+    Outcome applyDevice(const ZwaveDeviceRecord& record, uint16_t sequence);
     Outcome applyCapability(const ZwaveCapabilityRecord& info,
                             uint16_t sequence);
     Outcome applyState(const ZwaveStateRecord& state, uint16_t sequence);

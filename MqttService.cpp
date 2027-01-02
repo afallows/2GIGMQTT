@@ -65,6 +65,7 @@ void MqttService::reloadSettings() {
     zoneChimeCommandTopic_ = makeTopic("panel/zone_chime/set");
     sounderVolumeCommandTopic_ = makeTopic("panel/sounder_volume/set");
     zwaveCommandTopic_ = makeTopic("zwave/set");
+    zwavePingTopic_ = makeTopic("zwave/ping");
     if (settings_.enabled) {
         client_.setServer(settings_.host.c_str(), settings_.port);
         Serial.print(F("[mqtt] Configured broker "));
@@ -158,6 +159,7 @@ void MqttService::connectIfNeeded() {
     client_.publish(zoneChimeCommandTopic_.c_str(), "", true);
     client_.publish(sounderVolumeCommandTopic_.c_str(), "", true);
     client_.publish(zwaveCommandTopic_.c_str(), "", true);
+    client_.publish(zwavePingTopic_.c_str(), "", true);
     if (!state_.sounderVolumeKnown()) {
         // An old retained value is not authoritative after an ESP restart.
         // Clear it until the panel supplies a fresh read-back.
@@ -170,6 +172,7 @@ void MqttService::connectIfNeeded() {
     client_.subscribe(zoneChimeCommandTopic_.c_str());
     client_.subscribe(sounderVolumeCommandTopic_.c_str());
     client_.subscribe(zwaveCommandTopic_.c_str());
+    client_.subscribe(zwavePingTopic_.c_str());
     resetPublishTracking();
     state_.markAllForRepublish();
     nextPublishAt_ = millis();
@@ -200,6 +203,10 @@ void MqttService::onMessage(char* topic, uint8_t* payload,
     if (strcmp(topic, zwaveCommandTopic_.c_str()) == 0) {
         bridge_.zwave().request(reinterpret_cast<const char*>(payload), length,
                                 millis());
+        return;
+    }
+    if (strcmp(topic, zwavePingTopic_.c_str()) == 0) {
+        bridge_.zwave().ping(reinterpret_cast<const char*>(payload), length);
         return;
     }
     String message;

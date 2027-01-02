@@ -1124,6 +1124,232 @@ static void testReadsUnderLoad() {
     CHECK(rig.service.devices().listCount() > lists);
 }
 
+static void testPing() {
+    Rig rig;
+    rig.panel.build = 20011;
+    rig.panel.devices[14].present = true;
+    rig.start();
+    const auto ping = [&rig](const string& json) {
+        rig.service.ping(json.data(), json.size());
+    };
+    const auto pingNode = [&ping](int node) {
+        ping("{\"node\":" + std::to_string(node) + "}");
+    };
+
+    // Silence: one poll, one get about five seconds later, and that is all.
+    size_t before = rig.sent.size();
+    for (int index = 0; index < 48; ++index) {
+        pingNode(5);
+        rig.run(100);
+    }
+    CHECK(rig.sent.size() == before + 1);
+    rig.run(60000);
+    CHECK(rig.sent.size() == before + 2);
+    CHECK(rig.sent[before].line == "zwb_poll 5" &&
+          rig.sent[before + 1].line == "zwb_get 5");
+    const uint32_t gap = rig.sent[before + 1].at - rig.sent[before].at;
+    CHECK(gap >= 5000 && gap < 5100);
+    CHECK(rig.topic("zwave/005/availability") == "online");
+
+    // A device that was marked as failed answers: no get.
+    CHECK(rig.topic("zwave/014/availability") == "offline");
+    before = rig.sent.size();
+    pingNode(14);
+    rig.run(4000);
+    pingNode(14);
+    CHECK(rig.topic("zwave/014/availability") == "online");
+    rig.run(2000);
+    CHECK(rig.sent.size() == before + 1);
+    // Later it may be asked again.
+    pingNode(14);
+    rig.run(20000);
+    CHECK(rig.lines("zwb_poll 14", before) == 2 &&
+          rig.sent.size() == before + 2);
+
+    before = rig.sent.size();
+    for (const char* json :
+         {"", "5", "{}", "{\"node\":7}", "{\"node\":0}", "{\"node\":233}",
+          "{\"node\":-5}", "{\"node\":5.5}", "{\"node\":\"5\"}",
+          "{\"node\":261}", "{\"node\":5,\"node\":5}",
+          "{\"node\":5,\"channel\":0}", "{\"Node\":5}", "{\"node\":5} x",
+          "{\"node\":5", "{\"node\":null}", "{\"node\":4294967301}",
+          "{\"node\":5,}", "[{\"node\":5}]"}) {
+        ping(json);
+    }
+    ping("{\"node\":5" + string(300, ' ') + "}");
+    rig.run(20000);
+    CHECK(rig.sent.size() == before);
+
+    // Between the pages of a list. The list still ends, and removes nothing.
+    const uint32_t lists = rig.service.devices().listCount();
+    CHECK(rig.runUntil([&] { return rig.count("zwb_list", before) == 1; },
+                       620000));
+    pingNode(5);
+    pingNode(30);
+    CHECK(rig.runUntil(
+        [&] { return rig.service.devices().listCount() == lists + 1; }, 60000));
+    CHECK(rig.service.devices().completeListsInRow() >= 2);
+    rig.run(20000);
+    CHECK(rig.lines("zwb_poll 5", before) == 1 &&
+          rig.lines("zwb_poll 30", before) == 1);
+    CHECK(rig.lines("zwb_get 5", before) <= 1 &&
+          rig.lines("zwb_get 30", before) <= 1);
+
+    // Everyone at once, without end: commands go first, and the lists go on.
+    before = rig.sent.size();
+    const uint32_t listsBefore = rig.service.devices().listCount();
+    for (int second = 0; second < 1500; ++second) {
+        for (const int node : {5, 6, 9, 14, 20, 30}) pingNode(node);
+        if (second == 700) {
+            const size_t now = rig.sent.size();
+            rig.command("light", 5, 0, "on", "true");
+            rig.command("door", 9, 0, "lock", "\"unlocked\"");
+            rig.run(2500);
+            CHECK(has(rig.sent[now].line, " 9 0 lock unlocked ") &&
+                  has(rig.sent[now + 1].line, " 5 0 on 1 "));
+        }
+        rig.run(1000);
+    }
+    CHECK(rig.service.devices().listCount() >= listsBefore + 2);
+    for (const int node : {5, 6, 9, 14, 20, 30}) {
+        CHECK(rig.lines("zwb_poll " + std::to_string(node), before) > 10);
+    }
+    CHECK(rig.story("door") == "sent accepted done");
+    rig.run(120000);
+
+    // Nothing is kept for later.
+    before = rig.sent.size();
+    rig.busy = true;
+    pingNode(5);
+    rig.run(1000);
+    rig.link(ZwaveLink::Locked);
+    pingNode(6);
+    rig.busy = false;
+    rig.link(ZwaveLink::Open);
+    rig.run(100);
+    CHECK(!rig.available());
+    pingNode(6);
+    rig.run(90000);
+    CHECK(rig.available());
+    CHECK(rig.count("zwb_poll", before) == 0);
+    // Nor does one that was lost that way stop the next.
+    pingNode(5);
+    rig.run(10000);
+    CHECK(rig.count("zwb_poll", before) == 1);
+    CHECK(rig.ids.size() == 2);
+
+    Rig shown;
+    shown.panel.control = false;
+    shown.start();
+    before = shown.sent.size();
+    shown.service.ping("{\"node\":5}", 10);
+    shown.run(20000);
+    CHECK(shown.sent.size() == before);
+}
+
+// The panel decides what it does with a device it has marked as failed.
+static void testFailedDevice() {
+    for (const int build : {20010, 20011}) {
+        for (const bool present : {false, true}) {
+            Rig rig;
+            rig.panel.build = build;
+            rig.panel.devices[5].ok = 0;
+            rig.panel.devices[5].present = present;
+            rig.start();
+            CHECK(rig.topic("zwave/005/availability") == "offline");
+            rig.command("a", 5, 0, "on", "true");
+            rig.run(30000);
+            CHECK(rig.count("zwb_set") == 1);
+            CHECK(rig.story("a") == (build == 20010 ? "sent failed:dead"
+                                     : present ? "sent accepted done"
+                                               : "sent accepted no_answer"));
+            const bool back = build == 20011 && present;
+            CHECK(rig.topic("zwave/005/availability") ==
+                  (back ? "online" : "offline"));
+            CHECK(has(rig.topic("zwave/005/config"), "\"controllable\":true"));
+        }
+    }
+}
+
+static void testRefusedLock() {
+    Rig rig;
+    SimDevice& lock = rig.panel.devices[9];
+    lock.security = "none";
+    lock.refusesAll = true;
+    rig.panel.devices[10] = {"lock", 1, "Back", {{0, "lock", "locked", "rep"}}};
+    rig.start();
+    const auto controllable = [&rig](const string& node) {
+        return has(rig.topic("zwave/" + node + "/config"),
+                   "\"controllable\":true");
+    };
+    CHECK(controllable("009"));
+    const auto unlock = [&rig](const string& id) {
+        const size_t before = rig.sent.size();
+        rig.command(id, 9, 0, "lock", "\"unlocked\"");
+        rig.run(10000);
+        return rig.count("zwb_set", before);
+    };
+    // Any other refusal is about the moment only.
+    rig.panel.refusal = "busy";
+    CHECK(unlock("busy") == 1 && controllable("009"));
+    rig.panel.refusal.clear();
+    CHECK(unlock("a") == 1 && rig.story("a") == "sent failed:property");
+    CHECK(!controllable("009") && controllable("010"));
+    CHECK(unlock("b") == 0 && rig.story("b") == "failed:not_controllable");
+
+    // It stays that way through lists, a new name, a record without its
+    // security and a new unlock of the console.
+    rig.run(1300000);
+    lock.name = "Shed";
+    rig.panel.announce(9, rig.now);
+    lock.security = "odd";
+    rig.panel.announce(9, rig.now + 1000);
+    rig.run(3000);
+    CHECK(has(rig.topic("zwave/009/config"), "Shed") && !controllable("009"));
+    lock.security = "none";
+    rig.panel.announce(9, rig.now);
+    rig.link(ZwaveLink::Locked);
+    rig.run(1000);
+    rig.start();
+    CHECK(!controllable("009"));
+
+    // Added again with encryption.
+    lock.security = "s2a";
+    lock.refusesAll = false;
+    rig.panel.announce(9, rig.now);
+    rig.run(1000);
+    CHECK(controllable("009"));
+    CHECK(unlock("c") == 1 && rig.story("c") == "sent accepted done");
+
+    // A panel restart forgets it, and so does another kind of device.
+    for (const bool restart : {true, false}) {
+        lock.security = "none";
+        lock.refusesAll = true;
+        rig.panel.announce(9, rig.now);
+        rig.run(1000);
+        CHECK(controllable("009"));
+        unlock(restart ? "d" : "e");
+        CHECK(!controllable("009"));
+        if (restart) {
+            rig.panel.restart(rig.now);
+            rig.panel.hello(rig.now + 100);
+            rig.run(60000);
+        } else {
+            lock.kind = "switch";
+            lock.values = {{0, "on", "0", "rep"}};
+            rig.panel.announce(9, rig.now);
+            rig.run(20000);
+        }
+        CHECK(controllable("009"));
+    }
+
+    // Only for locks.
+    rig.panel.refusal = "prop";
+    rig.command("f", 5, 0, "on", "true");
+    rig.run(5000);
+    CHECK(rig.story("f") == "sent failed:property" && controllable("005"));
+}
+
 static void testWrap() {
     // The ids pass their end, and the clock passes its own.
     Rig rig(59997, UINT32_MAX - 30000);
@@ -1298,7 +1524,9 @@ int main() {
         {"damaged records", testDamagedRecords},
         {"odd device", testOddDevice}, {"clock", testClock},
         {"lock first", testLockFirst},
-        {"reads under load", testReadsUnderLoad}, {"wrap", testWrap},
+        {"reads under load", testReadsUnderLoad}, {"ping", testPing},
+        {"failed device", testFailedDevice},
+        {"refused lock", testRefusedLock}, {"wrap", testWrap},
         {"chaos", testChaos},
     };
     for (const auto& test : tests) {
